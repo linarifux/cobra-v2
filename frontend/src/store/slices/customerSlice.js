@@ -1,6 +1,7 @@
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit';
 import api from '../../utils/api'; 
 
+
 // 1. Fetch All Customers
 export const fetchCustomers = createAsyncThunk(
   'customers/fetchCustomers',
