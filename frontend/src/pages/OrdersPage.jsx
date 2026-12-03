@@ -18,6 +18,12 @@ import { fetchDivisions } from '../store/slices/divisionSlice';
 import { fetchInventory } from '../store/slices/inventorySlice';
 import { fetchNetSuiteRecords } from '../store/slices/netSuiteSlice';
 
+// Verifies the order is saved in our COBRA MongoDB database (not an unimported NetSuite record)
+const hasDatabaseOrderId = (order) =>
+  !order?.isNetSuite &&
+  /^[0-9a-fA-F]{24}$/.test(String(order?._id || '')) &&
+  Boolean(String(order?.orderNumber || '').trim());
+
 export default function OrdersPage() {
   const navigate = useNavigate();
   const dispatch = useDispatch();
@@ -264,7 +270,11 @@ export default function OrdersPage() {
       if (matchSearch && matchOrderType && matchCustomer && matchDivision && matchUser && matchDateStart && matchDateEnd) {
         const exactStatus = order.status || 'New';
         counts.All++;
-        if (counts[exactStatus] !== undefined) {
+        if (exactStatus === 'Billed') {
+          if (hasDatabaseOrderId(order)) {
+            counts.Billed++;
+          }
+        } else if (counts[exactStatus] !== undefined) {
           counts[exactStatus]++;
         }
       }
@@ -307,7 +317,11 @@ export default function OrdersPage() {
                           orderType.toLowerCase().includes(queryLower) ||
                           orderSource.toLowerCase().includes(queryLower);
                           
-      const matchStatus = filters.status === 'All' || exactStatus === filters.status;
+      // Only show orders with a real COBRA database order ID in the Billed tab
+      const matchStatus =
+        filters.status === 'All' ||
+        (exactStatus === filters.status &&
+          (filters.status !== 'Billed' || hasDatabaseOrderId(order)));
       const matchOrderType = filters.orderType === 'All' || orderType === filters.orderType;
       const matchCustomer = filters.customer === 'All' || orderCustomerId === String(filters.customer);
       const matchDivision = filters.division === 'All' || orderDivisionId === String(filters.division);
@@ -757,7 +771,15 @@ export default function OrdersPage() {
               { label: 'Total Orders', val: ordersData.length, color: 'text-slate-900' },
               { label: 'Awaiting Action', val: ordersData.filter(o => ['New', 'Pending'].includes(o.status || 'New')).length, color: 'text-rose-600' },
               { label: 'Picked / Ready', val: ordersData.filter(o => o.status === 'Picked').length, color: 'text-indigo-600' },
-              { label: 'Shipped / Billed', val: ordersData.filter(o => ['Shipped', 'Delivered', 'Billed'].includes(o.status)).length, color: 'text-emerald-600' },
+              {
+                label: 'Shipped / Billed',
+                val: ordersData.filter(
+                  o =>
+                    ['Shipped', 'Delivered'].includes(o.status) ||
+                    (o.status === 'Billed' && hasDatabaseOrderId(o))
+                ).length,
+                color: 'text-emerald-600'
+              },
             ].map((stat, i) => (
               <div key={i} className="bg-white/50 border border-white/60 p-3 rounded-2xl backdrop-blur-md shadow-sm transition-all hover:bg-white/70">
                 <p className="text-[10px] uppercase font-black text-slate-400">{stat.label}</p>
@@ -1178,6 +1200,7 @@ export default function OrdersPage() {
                       <option value="Delivered">Delivered</option>
                       <option value="Billed">Billed</option>
                     </select>
+                    
                   </div>
                   <div>
                     <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">Order Type</label>
