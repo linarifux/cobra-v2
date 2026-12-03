@@ -9,7 +9,7 @@ import autoTable from 'jspdf-autotable';
 
 import api from '../utils/api';
 import {
-  fetchOrderById, updateOrder, clearCurrentOrder,
+  fetchOrders, fetchOrderById, updateOrder, clearCurrentOrder,
   generateOrderLabel, downloadPurchasedLabel,
   voidOrderLabel, cancelOrderShipment, createOrderShipment
 } from '../store/slices/orderSlice';
@@ -17,6 +17,11 @@ import {
   fulfillNetSuiteOrder,
   invalidateNetSuiteCache
 } from '../store/slices/netSuiteSlice';
+import {
+  fetchShipStationShipmentById,
+  clearSelectedShipment,
+  invalidateShipStationShipmentCache
+} from '../store/slices/shipStationSlice';
 import { fetchInventory, updateInventory } from '../store/slices/inventorySlice';
 import { fetchUsers } from '../store/slices/userSlice';
 import { fetchCarriers, fetchCarrierPackages } from '../store/slices/carrierSlice';
@@ -107,9 +112,14 @@ export default function OrderDetailsPage() {
   // Access core Redux state
   const { currentOrder, status: orderLoadStatus, error: orderError } = useSelector((state) => state.orders || {});
   const { fulfillmentStatus: nsFulfillmentStatus } = useSelector((state) => state.netsuite || {});
+  const {
+    shipmentsById: ssShipmentsById = {},
+    selectedShipment: ssSelectedShipment = null,
+    shipmentStatus: ssShipmentLoadStatus = 'idle'
+  } = useSelector((state) => state.shipstation || {});
   const { items: inventoryData = [], status: inventoryStatus } = useSelector((state) => state.inventory || {});
   const { items: usersData = [], status: usersStatus } = useSelector((state) => state.users || {});
-  const { items: carriersData = [], packageTypes = [] } = useSelector((state) => state.carriers || {});
+  const { items: carriersData = [] } = useSelector((state) => state.carriers || {});
 
   // Connect to the freight providers state
   const { items: freightProvidersData = [] } = useSelector((state) => state.freightProviders || {});
@@ -166,9 +176,28 @@ export default function OrderDetailsPage() {
   const ssOrderId = ssData?.orderId || currentOrder?.shipstationOrderId || null;
   const ssLabelId = ssData?.labelId || null;
 
-  const hasShipStationLabel = Boolean(ssLabelId || purchasedLabelId);
-  const isLabelPurchased = hasShipStationLabel || !!shipping.trackingNumber;
-  const isShipmentCreated = !!ssOrderId;
+  // Resolve live ShipStation shipment status to detect shipments cancelled externally in ShipStation
+  const liveShipStationShipment = ssOrderId
+    ? (ssShipmentsById[ssOrderId] ||
+      ((ssSelectedShipment?.shipment_id || ssSelectedShipment?.shipmentId) === ssOrderId
+        ? ssSelectedShipment
+        : null))
+    : null;
+
+  const liveShipStationStatus = String(
+    liveShipStationShipment?.shipment_status ||
+    liveShipStationShipment?.shipmentStatus ||
+    ssData?.orderStatus ||
+    ''
+  ).toLowerCase();
+
+  const isShipStationCancelled = Boolean(ssOrderId) && liveShipStationStatus === 'cancelled';
+  const isCheckingShipStation = Boolean(ssOrderId) && ssShipmentLoadStatus === 'loading';
+
+  const hasShipStationLabel = Boolean(ssLabelId || purchasedLabelId) && !isShipStationCancelled;
+  const isLabelPurchased = hasShipStationLabel || (!!shipping.trackingNumber && !isShipStationCancelled);
+  // Treat a ShipStation-cancelled shipment as needing re-creation when COBRA is Picked
+  const isShipmentCreated = Boolean(ssOrderId) && !isShipStationCancelled;
   const isNetSuiteOrder = currentOrder?.orderSource === 'NETSUITE';
   const isSyncingNetSuite = nsFulfillmentStatus === 'loading';
 
@@ -203,6 +232,17 @@ export default function OrderDetailsPage() {
       dispatch(fetchProcessingChargesByCustomer(customerId));
     }
   }, [currentOrder?.customer, dispatch]);
+
+  // Fetch live ShipStation shipment status whenever an order has a linked ShipStation shipment ID
+  useEffect(() => {
+    if (ssOrderId) {
+      dispatch(
+        fetchShipStationShipmentById({ shipmentId: ssOrderId, forceRefresh: true })
+      );
+    } else {
+      dispatch(clearSelectedShipment());
+    }
+  }, [ssOrderId, dispatch]);
 
   const processingFeesPreview = useMemo(() => {
     const config = customerCharges.length > 0 ? customerCharges[0] : {};
@@ -254,7 +294,10 @@ export default function OrderDetailsPage() {
     setNetSuiteSyncState({ synced: false, error: null });
     setPurchasedLabelId(null);
     if (isValidMongoId) dispatch(fetchOrderById(id));
-    return () => { dispatch(clearCurrentOrder()); };
+    return () => {
+      dispatch(clearCurrentOrder());
+      dispatch(clearSelectedShipment());
+    };
   }, [id, isValidMongoId, dispatch]);
 
   useEffect(() => {
@@ -383,7 +426,6 @@ export default function OrderDetailsPage() {
   }, [currentOrder, inventoryData]);
 
   // Helper: only send timestamps that are set, explicitly cleared, or overridden
-  // so untouched empty fields can be auto-stamped by the backend on status changes.
   const buildLifecycleTimestampPayload = (overrides = {}) => {
     const entries = [
       ['shipmentCreatedAt', shipmentCreatedAt, currentOrder?.shipmentCreatedAt],
@@ -441,7 +483,7 @@ export default function OrderDetailsPage() {
     updatePackage(pkgId, 'weightInOunces', newTotal);
   };
 
-  // Manual retry / push fulfillment to NetSuite (e.g., after a sync error or manual tracking entry)
+  // Manual retry / push fulfillment to NetSuite
   const handleSyncToNetSuite = async () => {
     const orderIdOrTranId = currentOrder?.netSuiteId || currentOrder?.legacyNumber;
     const trackingStr = String(shipping.trackingNumber || currentOrder?.shippingDetails?.trackingNumber || '').trim();
@@ -738,7 +780,6 @@ export default function OrderDetailsPage() {
       const blobUrl = doc.output('bloburl');
       window.open(blobUrl, '_blank');
 
-      // COBRA DB only — no NetSuite sync until shipped with tracking
       if (!shipping.trackingNumber) {
         const res = await dispatch(
           updateOrder({ id: currentOrder._id, updateData: { status: 'Picked' } })
@@ -842,7 +883,6 @@ export default function OrderDetailsPage() {
       isRushOrder: isRushOrder,
       ...(selectedUserId ? { user: selectedUserId } : { user: null }),
 
-      // Only send set or explicitly cleared timestamps so backend auto-stamps status transitions
       ...buildLifecycleTimestampPayload(),
 
       notes: notes,
@@ -895,6 +935,7 @@ export default function OrderDetailsPage() {
 
       if (isChangingToCancelled) {
         dispatch(fetchInventory());
+        dispatch(invalidateShipStationShipmentCache());
         toast.success('Order cancelled. Items returned to stock and shipment reversed.');
       } else {
         toast.success('Order saved successfully.');
@@ -971,6 +1012,7 @@ export default function OrderDetailsPage() {
       setOrderStatus('Cancelled');
       applyOrderTimestamps(updatedOrder);
       setCancelledAt(formatDatetimeLocal(updatedOrder?.cancelledAt || nowIso));
+      dispatch(invalidateShipStationShipmentCache());
       dispatch(fetchOrderById(currentOrder._id));
       toast.success('Order cancelled. Items returned to stock.');
     } catch (error) {
@@ -1056,15 +1098,59 @@ export default function OrderDetailsPage() {
       // Save modified metrics & timeline timestamp to database instantly
       await dispatch(updateOrder({ id: currentOrder._id, updateData: updatePayload })).unwrap();
 
-      // Push to ShipStation
-      await dispatch(createOrderShipment({ orderId: currentOrder._id, fulfillmentData: shipstationPayload })).unwrap();
+      let updatedOrder = null;
 
-      toast.success("Shipment successfully created in ShipStation.");
+      // If previous ShipStation shipment was cancelled, update/reactivate via PUT; otherwise POST
+      if (isShipStationCancelled) {
+        const res = await api.put(
+          `/shipstation/shipments/${currentOrder._id}`,
+          shipstationPayload
+        );
+        updatedOrder = res.data?.data?.order || null;
+        const wasUpdatedInPlace = res.data?.data?.wasUpdatedInPlace;
+        toast.success(
+          wasUpdatedInPlace
+            ? "Cancelled ShipStation shipment updated and set to pending."
+            : `Shipment recreated as ${updatedOrder?.orderNumber || 'pending'} in ShipStation.`
+        );
+      } else {
+        const res = await dispatch(
+          createOrderShipment({
+            orderId: currentOrder._id,
+            fulfillmentData: shipstationPayload
+          })
+        ).unwrap();
+        updatedOrder = res?.data?.order || res?.order || null;
+        toast.success("Shipment successfully created in ShipStation.");
+      }
+
+      dispatch(invalidateShipStationShipmentCache());
       setCreateShipmentModalOpen(false);
 
-      window.location.reload();
+      // Refresh order & live ShipStation shipment immediately so the new orderNumber renders without reload
+      const refreshedRes = await dispatch(fetchOrderById(currentOrder._id)).unwrap();
+      const refreshedOrder = refreshedRes?.data?.order || refreshedRes?.order || refreshedRes || updatedOrder;
+      const newShipmentId =
+        refreshedOrder?.shipstationDetails?.orderId ||
+        updatedOrder?.shipstationDetails?.orderId;
+
+      if (newShipmentId) {
+        dispatch(
+          fetchShipStationShipmentById({
+            shipmentId: newShipmentId,
+            forceRefresh: true
+          })
+        );
+      }
+
+      // Refresh orders list in background so the updated orderNumber also shows on the Orders page
+      dispatch(fetchOrders({}));
     } catch (error) {
-      toast.error("Failed to create shipment", { description: typeof error === 'string' ? error : error.message });
+      const errMsg =
+        error?.response?.data?.message ||
+        (typeof error === 'string' ? error : error.message);
+      toast.error("Failed to create shipment", { description: errMsg });
+    } finally {
       setIsCreatingShipment(false);
     }
   };
@@ -1190,6 +1276,7 @@ export default function OrderDetailsPage() {
         }
       }
 
+      dispatch(invalidateShipStationShipmentCache());
       dispatch(fetchOrderById(currentOrder._id));
     } catch (error) {
       toast.error(`Label Generation Failed`, { description: typeof error === 'string' ? error : error.message });
@@ -1234,6 +1321,7 @@ export default function OrderDetailsPage() {
       setShippedAt('');
       setNetSuiteSyncState({ synced: false, error: null });
       setFulfillOpen(false);
+      dispatch(invalidateShipStationShipmentCache());
       dispatch(fetchOrderById(currentOrder._id));
     } catch (err) {
       toast.error("Failed to void label", { description: typeof err === 'string' ? err : err.message });
@@ -1252,6 +1340,7 @@ export default function OrderDetailsPage() {
       setShipmentCreatedAt('');
       setShippedAt('');
       setFulfillOpen(false);
+      dispatch(invalidateShipStationShipmentCache());
       dispatch(fetchOrderById(currentOrder._id));
     } catch (err) {
       toast.error("Failed to cancel shipment", { description: typeof err === 'string' ? err : err.message });
@@ -1293,6 +1382,8 @@ export default function OrderDetailsPage() {
         isGeneratingDocs={isGeneratingDocs}
         isShipmentCreated={isShipmentCreated}
         isLabelPurchased={isLabelPurchased}
+        isShipStationCancelled={isShipStationCancelled}
+        isCheckingShipStation={isCheckingShipStation}
         isSyncingNetSuite={isSyncingNetSuite}
         handleDeleteOrder={handleDeleteOrder}
         handleCancelOrder={handleCancelOrder}
@@ -1301,6 +1392,30 @@ export default function OrderDetailsPage() {
         setCreateShipmentModalOpen={setCreateShipmentModalOpen}
         setFulfillOpen={setFulfillOpen}
       />
+
+      {/* Alert when ShipStation shipment is cancelled while COBRA order is Picked */}
+      {isShipStationCancelled && orderStatus === 'Picked' && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-2xl border bg-amber-50/90 border-amber-200 text-amber-900 backdrop-blur-xl shadow-sm">
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+            <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+            <div className="text-xs min-w-0">
+              <p className="font-black uppercase tracking-wider text-[10px]">
+                ShipStation Shipment Cancelled ({ssOrderId})
+              </p>
+              <p className="text-[11px] font-medium opacity-85">
+                This order is marked Picked in COBRA, but its shipment is cancelled in ShipStation. Recreate the shipment to update details and mark it pending again.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => setCreateShipmentModalOpen(true)}
+            disabled={isSaving || isCreatingShipment}
+            className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 text-white text-[10px] font-black uppercase tracking-widest hover:bg-amber-700 transition-all shadow-sm disabled:opacity-60 shrink-0"
+          >
+            <RefreshCw size={12} /> Recreate Shipment
+          </button>
+        </div>
+      )}
 
       {/* NetSuite Fulfillment Sync Status / Manual Retry Bar */}
       {isNetSuiteOrder && currentOrder.legacyNumber && (netSuiteSyncState.error || netSuiteSyncState.synced || shipping.trackingNumber) && (
@@ -1430,7 +1545,7 @@ export default function OrderDetailsPage() {
               orderStatus={orderStatus}
               carriersData={carriersData}
               freightProvidersData={freightProvidersData}
-              shipmentId={currentOrder?.shipstationDetails?.orderId || ''}
+              shipmentId={isShipmentCreated ? (currentOrder?.shipstationDetails?.orderId || '') : ''}
               handleDirectSaveMetrics={handleDirectSaveMetrics}
               manuallyAdjustedWeightOunces={manualAdjustmentOz}
             />

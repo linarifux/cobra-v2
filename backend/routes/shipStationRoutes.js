@@ -12,7 +12,9 @@ import {
     fetchCarrierPackages,
     fetchRatesWithShipmentId,
     fetchRateShoppers,
-    fetchFreightProviders
+    fetchFreightProviders,
+    fetchShipmentById,
+    updateOrderShipment
 } from '../controllers/shipStationController.js';
 import { protect, restrictTo } from '../middlewares/authMiddleware.js';
 
@@ -46,6 +48,13 @@ router.post('/shipments/:shipmentId/get-rates', fetchRatesWithShipmentId);
 router.post('/label/:orderId', restrictTo('admin', 'super_admin', 'staff'), generateOrderLabel);
 
 router.post('/shipments/:orderId', restrictTo('admin', 'super_admin', 'staff'), createOrderShipment);
+
+router.get('/shipments/:shipmentId', restrictTo('admin', 'super_admin', 'staff'), fetchShipmentById);
+router.put(
+  '/shipments/:orderId',
+  restrictTo('admin', 'super_admin', 'staff'),
+  updateOrderShipment,
+);
 
 // View/Download/Cancel/Void operations
 router.get('/labels/download/:orderId', restrictTo('admin', 'super_admin', 'staff'), downloadOrderLabel);

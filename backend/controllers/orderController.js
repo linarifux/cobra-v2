@@ -51,7 +51,6 @@ const syncLifecycleTimestamps = (payload, existingOrder = null) => {
     'cancelledAt',
   ];
 
-  // Normalize any explicitly provided date values
   for (const field of fields) {
     if (Object.prototype.hasOwnProperty.call(payload, field)) {
       payload[field] = parseOptionalDate(payload[field]);
@@ -243,7 +242,7 @@ const calculateProcessingFees = async (orderData) => {
   return fees;
 };
 
-// Helper function to generate the sequential order number
+// Helper function to generate the sequential order number (safely handles -Rxxxx suffixes)
 const generateOrderNumber = async (OrderModel) => {
   const currentYear = new Date().getFullYear();
 
@@ -252,13 +251,14 @@ const generateOrderNumber = async (OrderModel) => {
       $gte: new Date(`${currentYear}-01-01T00:00:00.000Z`),
       $lt: new Date(`${currentYear + 1}-01-01T00:00:00.000Z`),
     },
-    orderNumber: { $regex: `^COB-${currentYear}-` },
+    orderNumber: { $regex: `^COB-${currentYear}-\\d+` },
   }).sort({ createdAt: -1 });
 
   let nextSequence = 135051;
 
   if (latestOrder && latestOrder.orderNumber) {
-    const latestSequenceStr = latestOrder.orderNumber.split('-')[2];
+    const match = latestOrder.orderNumber.match(/^COB-\d{4}-(\d+)/);
+    const latestSequenceStr = match ? match[1] : null;
 
     if (latestSequenceStr && !isNaN(latestSequenceStr)) {
       const currentSerial = parseInt(latestSequenceStr, 10);
@@ -504,6 +504,12 @@ export const getAllOrders = catchAsync(async (req, res, next) => {
       { orderNumber: { $regex: req.query.search, $options: 'i' } },
       { legacyNumber: { $regex: req.query.search, $options: 'i' } },
       {
+        'shipstationDetails.externalShipmentId': {
+          $regex: req.query.search,
+          $options: 'i',
+        },
+      },
+      {
         'shippingAddress.recipientName': {
           $regex: req.query.search,
           $options: 'i',
@@ -630,6 +636,16 @@ export const updateOrder = catchAsync(async (req, res, next) => {
     }
   }
 
+  // Prevent accidentally blanking out orderNumber during updates
+  if (Object.prototype.hasOwnProperty.call(req.body, 'orderNumber')) {
+    const trimmedOrderNumber = String(req.body.orderNumber || '').trim();
+    if (trimmedOrderNumber) {
+      req.body.orderNumber = trimmedOrderNumber;
+    } else {
+      delete req.body.orderNumber;
+    }
+  }
+
   const isNetSuiteOrder =
     (req.body.orderSource || order.orderSource) === 'NETSUITE';
 
@@ -695,6 +711,18 @@ export const updateOrder = catchAsync(async (req, res, next) => {
       else if (shipmentId) await cancelShipment(shipmentId);
     } catch (e) {
       console.warn(`Failed to selectively void ShipStation records:`, e.message);
+    }
+
+    // Keep shipstationDetails status aligned in DB when cancelling
+    if (shipmentId || labelId) {
+      req.body.shipstationDetails = {
+        ...(order.shipstationDetails
+          ? order.shipstationDetails.toObject()
+          : {}),
+        ...(req.body.shipstationDetails || {}),
+        labelId: null,
+        orderStatus: 'cancelled',
+      };
     }
 
     if (order.items && order.items.length > 0) {

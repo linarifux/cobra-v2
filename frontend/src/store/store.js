@@ -21,6 +21,7 @@ import cartReducer from './slices/cartSlice';
 import rateReducer from './slices/rateSlice'; 
 import processingChargeReducer from './slices/processingChargeSlice';
 import receivingChargeReducer from './slices/receivingChargeSlice'; 
+import shipStationReducer from './slices/shipStationSlice';
 
 import netSuiteReducer from './slices/netSuiteSlice';
 
@@ -57,6 +58,8 @@ export const store = configureStore({
     netsuite: netSuiteReducer,
     // 4. Freight Providers
     freightProviders: freightProviderReducer,
+
+    shipstation: shipStationReducer,
  
 
     // 5. Vendor Carriers

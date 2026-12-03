@@ -12,6 +12,8 @@ import {
   getCarrierPackages,
   createLabel,
   createShipment,
+  updateShipment,
+  restoreShipment,
   getLabelByExternalId,
   cancelShipment,
   voidLabel,
@@ -21,6 +23,7 @@ import {
   getRateShoppers,
   getRatesWithShipmentId,
   getFreightProviders,
+  getShipmentById,
 } from "../services/shipStationService.js";
 
 // Fallback to 08036 if not set in .env
@@ -58,7 +61,6 @@ const getMIKROShipFrom = () => ({
 const mapPackages = (packages, totalWeightInOunces = 16) => {
   if (packages && packages.length > 0) {
     return packages.map((pkg) => ({
-      // Restored dynamic package code parsing so ShipStation respects the box types
       package_code: pkg.packageCode || "package",
       weight: {
         value: pkg.weightInOunces > 0 ? Math.ceil(pkg.weightInOunces) : 16,
@@ -84,19 +86,15 @@ const mapPackages = (packages, totalWeightInOunces = 16) => {
   ];
 };
 
-// =====================================================================
-// CENTRALIZED CORE LOGIC FOR CREATING SHIPMENTS
-// =====================================================================
-
-export const executeShipmentCreation = async (
+// --- HELPER: Build Writable ShipStation v2 Shipment Body ---
+const buildShipStationShipmentBody = ({
   order,
-  frontendPackages = [],
-  isResidential = false,
-  carrierCodeOverride = null,
-  serviceCodeOverride = null,
-  extraDetails = {},
-) => {
-  const displayId = order.orderNumber || order._id.toString();
+  displayId,
+  carrier,
+  finalServiceCode,
+  isResidential,
+  frontendPackages,
+}) => {
   const {
     companyName,
     recipientName,
@@ -110,24 +108,6 @@ export const executeShipmentCreation = async (
     email,
   } = order.shippingAddress || {};
 
-  if (!recipientName || !line1 || !city || !state || !zip)
-    throw new Error("Incomplete destination address.");
-
-  const finalCarrierType = order.shippingDetails?.carrierType;
-  const finalServiceCode = order.shippingDetails?.serviceCode;
-
-  if (!finalCarrierType || !finalServiceCode)
-    throw new Error("Shipping carrier and service code must be selected.");
-
-  const divisionId = order.division._id || order.division;
-  const carrier = await Carrier.findOne({
-    carrierType: finalCarrierType,
-    division: divisionId,
-    isActive: true,
-  });
-  if (!carrier)
-    throw new Error(`Carrier configuration not found for ${finalCarrierType}.`);
-
   const shipToCountry = normalizeCountry(country);
 
   const totalWeight =
@@ -136,6 +116,7 @@ export const executeShipmentCreation = async (
         acc + Number(item.weight || 0) * Number(item.quantity || 1),
       0,
     ) || 16;
+
   const finalPackages =
     frontendPackages && frontendPackages.length > 0
       ? mapPackages(frontendPackages)
@@ -150,80 +131,200 @@ export const executeShipmentCreation = async (
   const shippingCost = Number(order.shippingDetails?.shippingCost || 0);
   const tax = subtotal * 0.08;
 
-  // Exact Payload schema corresponding to ShipStation v2 shipments specification
-  const shipmentPayload = {
-    shipments: [
-      {
-        validate_address: "no_validation",
-        external_shipment_id: displayId,
-        carrier_id: carrier.shipStationId,
-        service_code: finalServiceCode,
-        create_sales_order: true,
-        is_gift: false,
-        zone: 0,
-        display_scheme: "paperless",
-        requested_shipment_service: finalServiceCode,
-        shipment_status: "pending",
-        amount_paid: {
-          currency: "usd",
-          amount: Number((subtotal + shippingCost + tax).toFixed(2)),
-        },
-        shipping_paid: {
-          currency: "usd",
-          amount: Number(shippingCost.toFixed(2)),
-        },
-        tax_paid: {
-          currency: "usd",
-          amount: Number(tax.toFixed(2)),
-        },
-        ship_to: {
-          name: recipientName,
-          phone: phone || "",
-          email: email || order.customer?.contactEmail || "",
-          company_name: companyName || "",
-          address_line1: line1,
-          address_line2: line2 || "",
-          city_locality: city,
-          state_province: state,
-          postal_code: zip,
-          country_code: shipToCountry,
-          address_residential_indicator: isResidential ? "yes" : "no",
-        },
-        ship_from: getMIKROShipFrom(),
-        items:
-          order.items?.map((item) => ({
-            name: item.name ? item.name.substring(0, 200) : "Merchandise",
-            sku: item.sku || "UNKNOWN",
-            quantity: item.quantity || 1,
-            weight: { value: item.weight || 0, unit: "ounce" },
-          })) || [],
-        packages: finalPackages,
-      },
-    ],
+  return {
+    validate_address: "no_validation",
+    external_shipment_id: displayId,
+    carrier_id: carrier.shipStationId,
+    service_code: finalServiceCode,
+    create_sales_order: true,
+    is_gift: false,
+    zone: 0,
+    display_scheme: "paperless",
+    requested_shipment_service: finalServiceCode,
+    amount_paid: {
+      currency: "usd",
+      amount: Number((subtotal + shippingCost + tax).toFixed(2)),
+    },
+    shipping_paid: {
+      currency: "usd",
+      amount: Number(shippingCost.toFixed(2)),
+    },
+    tax_paid: {
+      currency: "usd",
+      amount: Number(tax.toFixed(2)),
+    },
+    ship_to: {
+      name: recipientName,
+      phone: phone || "",
+      email: email || order.customer?.contactEmail || "",
+      company_name: companyName || "",
+      address_line1: line1,
+      address_line2: line2 || "",
+      city_locality: city,
+      state_province: state,
+      postal_code: zip,
+      country_code: shipToCountry,
+      address_residential_indicator: isResidential ? "yes" : "no",
+    },
+    ship_from: getMIKROShipFrom(),
+    items:
+      order.items?.map((item) => ({
+        name: item.name ? item.name.substring(0, 200) : "Merchandise",
+        sku: item.sku || "UNKNOWN",
+        quantity: item.quantity || 1,
+        weight: { value: item.weight || 0, unit: "ounce" },
+      })) || [],
+    packages: finalPackages,
   };
+};
 
-  const shipmentResponse = await createShipment(shipmentPayload);
+// =====================================================================
+// CENTRALIZED CORE LOGIC FOR CREATING / REACTIVATING SHIPMENTS
+// =====================================================================
 
-  if (shipmentResponse?.hasErrors || shipmentResponse?.has_errors) {
-    const failedItem =
-      shipmentResponse.shipments?.[0] || shipmentResponse.results?.[0];
-    const errorMessage =
-      failedItem?.errors?.[0] ||
-      failedItem?.errorMessage ||
-      "ShipStation rejected the fulfillment criteria.";
-    throw new Error(errorMessage);
+export const executeShipmentCreation = async (
+  order,
+  frontendPackages = [],
+  isResidential = false,
+  carrierCodeOverride = null,
+  serviceCodeOverride = null,
+  extraDetails = {},
+) => {
+  const displayId = order.orderNumber || order._id.toString();
+  const { recipientName, line1, city, state, zip } = order.shippingAddress || {};
+
+  if (!recipientName || !line1 || !city || !state || !zip)
+    throw new Error("Incomplete destination address.");
+
+  const finalCarrierType =
+    carrierCodeOverride || order.shippingDetails?.carrierType;
+  const finalServiceCode =
+    serviceCodeOverride || order.shippingDetails?.serviceCode;
+
+  if (!finalCarrierType || !finalServiceCode)
+    throw new Error("Shipping carrier and service code must be selected.");
+
+  const divisionId = order.division._id || order.division;
+  const carrier = await Carrier.findOne({
+    carrierType: finalCarrierType,
+    division: divisionId,
+    isActive: true,
+  });
+  if (!carrier)
+    throw new Error(`Carrier configuration not found for ${finalCarrierType}.`);
+
+  const baseShipmentBody = buildShipStationShipmentBody({
+    order,
+    displayId,
+    carrier,
+    finalServiceCode,
+    isResidential,
+    frontendPackages,
+  });
+
+  // Check live status if an existing ShipStation shipment ID is linked to this order
+  const existingShipmentId = order.shipstationDetails?.orderId || null;
+  let existingLiveStatus = String(
+    order.shipstationDetails?.orderStatus || "",
+  ).toLowerCase();
+
+  if (existingShipmentId) {
+    try {
+      const liveShipment = await getShipmentById(existingShipmentId);
+      existingLiveStatus = String(
+        liveShipment?.shipment_status ||
+          liveShipment?.shipmentStatus ||
+          existingLiveStatus,
+      ).toLowerCase();
+    } catch (lookupErr) {
+      console.warn(
+        `[ShipStation] Could not fetch existing shipment ${existingShipmentId}:`,
+        lookupErr.message,
+      );
+    }
   }
 
-  const processedShipment =
-    shipmentResponse?.shipments?.[0] ||
-    shipmentResponse?.results?.[0] ||
-    shipmentResponse;
+  const isRecreatingCancelled = existingLiveStatus === "cancelled";
+
+  let processedShipment = null;
+  let wasUpdatedInPlace = false;
+  let finalExternalShipmentId = displayId;
+
+  // If the existing shipment is cancelled on ShipStation while COBRA is Picked:
+  // 1. Try restoring and updating the existing shipment in place.
+  // 2. If ShipStation keeps it cancelled or rejects the update, fall back to creating a fresh pending shipment.
+  if (existingShipmentId && isRecreatingCancelled) {
+    try {
+      try {
+        await restoreShipment(existingShipmentId);
+      } catch (restoreErr) {
+        console.warn(
+          `[ShipStation] Restore skipped/rejected for cancelled shipment ${existingShipmentId}:`,
+          restoreErr.message,
+        );
+      }
+
+      const updated = await updateShipment(existingShipmentId, baseShipmentBody);
+      const updatedStatus = String(
+        updated?.shipment_status || updated?.shipmentStatus || "",
+      ).toLowerCase();
+
+      if (updated && updatedStatus && updatedStatus !== "cancelled") {
+        processedShipment = updated;
+        wasUpdatedInPlace = true;
+        finalExternalShipmentId =
+          updated.external_shipment_id || displayId;
+      }
+    } catch (updateErr) {
+      console.warn(
+        `[ShipStation] In-place update of cancelled shipment ${existingShipmentId} rejected (${updateErr.message}); creating a fresh pending shipment.`,
+      );
+    }
+  }
+
+  // Standard creation OR fallback creation if ShipStation refuses to un-cancel in place
+  if (!processedShipment) {
+    // Strip any previous -Rxxxx suffix so repeated recreations never chain suffixes
+    const baseOrderNumber = displayId.replace(/-R\d+$/, "");
+    finalExternalShipmentId = isRecreatingCancelled
+      ? `${baseOrderNumber}-R${Date.now().toString().slice(-4)}`
+      : displayId;
+
+    const shipmentResponse = await createShipment({
+      shipments: [
+        {
+          ...baseShipmentBody,
+          external_shipment_id: finalExternalShipmentId,
+          shipment_status: "pending",
+        },
+      ],
+    });
+
+    if (shipmentResponse?.hasErrors || shipmentResponse?.has_errors) {
+      const failedItem =
+        shipmentResponse.shipments?.[0] || shipmentResponse.results?.[0];
+      const errorMessage =
+        failedItem?.errors?.[0] ||
+        failedItem?.errorMessage ||
+        "ShipStation rejected the fulfillment criteria.";
+      throw new Error(errorMessage);
+    }
+
+    processedShipment =
+      shipmentResponse?.shipments?.[0] ||
+      shipmentResponse?.results?.[0] ||
+      shipmentResponse;
+  }
+
   if (
     !processedShipment ||
     (!processedShipment.shipment_id && !processedShipment.shipmentId)
   ) {
     throw new Error("ShipStation failed to return a valid shipment ID.");
   }
+
+  const resolvedExternalId =
+    processedShipment.external_shipment_id || finalExternalShipmentId;
 
   // ==========================================
   // SHIPSTATION INTEGRATION: Assign Division Tag
@@ -243,9 +344,24 @@ export const executeShipmentCreation = async (
     }
   }
 
+  // Sync COBRA orderNumber with the newly recreated ShipStation Order #
+  const previousOrderNumber = order.orderNumber;
+  if (
+    !wasUpdatedInPlace &&
+    isRecreatingCancelled &&
+    resolvedExternalId &&
+    resolvedExternalId !== order.orderNumber
+  ) {
+    order.orderNumber = resolvedExternalId;
+  }
+
   // Update local Order model states
   order.shippingDetails.carrierType = finalCarrierType;
   order.shippingDetails.serviceCode = finalServiceCode;
+
+  if (isRecreatingCancelled) {
+    order.shippingDetails.trackingNumber = "";
+  }
 
   // Update internal metrics & fees payload
   if (extraDetails.cartoons !== undefined)
@@ -257,7 +373,6 @@ export const executeShipmentCreation = async (
   if (extraDetails.totalWeightOunces !== undefined)
     order.shippingDetails.totalWeightOunces = extraDetails.totalWeightOunces;
 
-  // FIX: Sync frontend processing fees explicitly
   if (extraDetails.processingFees)
     order.processingFees = extraDetails.processingFees;
 
@@ -273,19 +388,31 @@ export const executeShipmentCreation = async (
 
   order.shipstationDetails = {
     orderId: processedShipment.shipment_id || processedShipment.shipmentId,
+    labelId: null,
     orderKey:
-      processedShipment.external_shipment_id ||
+      resolvedExternalId ||
       processedShipment.shipmentId ||
       "",
     orderStatus:
       processedShipment.shipment_status ||
       processedShipment.shipmentStatus ||
       "pending",
-    externalShipmentId: displayId,
+    externalShipmentId: resolvedExternalId,
   };
+
+  if (!order.shipmentCreatedAt) {
+    order.shipmentCreatedAt = new Date();
+  }
+
   await order.save();
 
   // Create or update the Shipment Tracker model
+  const historyNote = wasUpdatedInPlace
+    ? "Existing cancelled ShipStation shipment restored and updated to pending."
+    : isRecreatingCancelled
+      ? `Previous ShipStation shipment (${previousOrderNumber}) was cancelled; recreated as ${order.orderNumber} (pending).`
+      : "Pushed to fulfillment dashboard.";
+
   let shipmentTracker = await Shipment.findOne({ order: order._id });
   if (!shipmentTracker) {
     shipmentTracker = new Shipment({
@@ -293,24 +420,26 @@ export const executeShipmentCreation = async (
       division: divisionId,
       currentStatus: "Shipment Created",
       isShipmentCreated: true,
+      isLabelPurchased: false,
       statusHistory: [
         {
           status: "Shipment Created",
-          notes: "Pushed to fulfillment dashboard.",
+          notes: historyNote,
         },
       ],
     });
   } else {
     shipmentTracker.isShipmentCreated = true;
+    shipmentTracker.isLabelPurchased = false;
     shipmentTracker.currentStatus = "Shipment Created";
     shipmentTracker.statusHistory.push({
       status: "Shipment Created",
-      notes: "Pushed to fulfillment dashboard.",
+      notes: historyNote,
     });
   }
   await shipmentTracker.save();
 
-  return { shipment: processedShipment, order };
+  return { shipment: processedShipment, order, wasUpdatedInPlace };
 };
 
 // =====================================================================
@@ -320,18 +449,15 @@ export const executeShipmentCreation = async (
 export const fetchWarehouses = catchAsync(async (req, res, next) => {
   try {
     const warehouses = await getWarehouses();
-    res
-      .status(200)
-      .json({
-        status: "success",
-        results: warehouses?.length || 0,
-        data: { warehouses },
-      });
+    res.status(200).json({
+      status: "success",
+      results: warehouses?.length || 0,
+      data: { warehouses },
+    });
   } catch (error) {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
   }
 });
-
 
 export const fetchCarriers = catchAsync(async (req, res, next) => {
   try {
@@ -352,13 +478,11 @@ export const fetchCarriers = catchAsync(async (req, res, next) => {
         packageDimensios: p.dimensions,
       })),
     }));
-    res
-      .status(200)
-      .json({
-        status: "success",
-        results: filteredCarriers?.length || 0,
-        data: filteredCarriers,
-      });
+    res.status(200).json({
+      status: "success",
+      results: filteredCarriers?.length || 0,
+      data: filteredCarriers,
+    });
   } catch (error) {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
   }
@@ -376,12 +500,11 @@ export const fetchCarrierPackages = catchAsync(async (req, res, next) => {
   }
 });
 
-// --- NEW: Fetch Rate Shoppers ---
+// --- Fetch Rate Shoppers ---
 export const fetchRateShoppers = catchAsync(async (req, res, next) => {
   try {
     const response = await getRateShoppers(req.query);
     const rateShoppers = response?.rate_shoppers || [];
-    // Debugging output to verify the response structure
 
     res.status(200).json({
       status: "success",
@@ -434,13 +557,11 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
       carrierFriendlyName: r.carrier_friendly_name || r.carrier_code,
     }));
 
-    res
-      .status(200)
-      .json({
-        status: "success",
-        results: normalizedRates.length,
-        data: { rates: normalizedRates },
-      });
+    res.status(200).json({
+      status: "success",
+      results: normalizedRates.length,
+      data: { rates: normalizedRates },
+    });
   } catch (error) {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
   }
@@ -486,7 +607,7 @@ export const fetchLiveRates = catchAsync(async (req, res, next) => {
           : address.name || "Customer",
         phone: address.contactPhone || address.phone || "",
         email: address.contactEmail || address.email || "",
-        company_name: "", // Explicitly blank
+        company_name: "",
         address_line1: address.street1 || address.line1 || "123 Main St",
         address_line2: address.street2 || address.line2 || "",
         city_locality: address.city || address.city_locality,
@@ -514,13 +635,11 @@ export const fetchLiveRates = catchAsync(async (req, res, next) => {
       shipmentCost: r.shipping_amount?.amount || 0,
       transitDays: r.delivery_days || null,
     }));
-    res
-      .status(200)
-      .json({
-        status: "success",
-        results: normalizedRates?.length || 0,
-        data: { rates: normalizedRates },
-      });
+    res.status(200).json({
+      status: "success",
+      results: normalizedRates?.length || 0,
+      data: { rates: normalizedRates },
+    });
   } catch (error) {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
   }
@@ -560,7 +679,7 @@ export const getCheckoutRates = catchAsync(async (req, res, next) => {
               : "Customer",
             phone: address.contactPhone || "",
             email: address.contactEmail || "",
-            company_name: "", // Explicitly blank
+            company_name: "",
             address_line1: address.street1 || address.street || "123 Main St",
             address_line2: address.street2 || "",
             city_locality: address.city,
@@ -606,13 +725,11 @@ export const getCheckoutRates = catchAsync(async (req, res, next) => {
     await Promise.all(rateRequests);
     unifiedRates.sort((a, b) => a.cost - b.cost);
 
-    res
-      .status(200)
-      .json({
-        status: "success",
-        results: unifiedRates.length,
-        data: { rates: unifiedRates },
-      });
+    res.status(200).json({
+      status: "success",
+      results: unifiedRates.length,
+      data: { rates: unifiedRates },
+    });
   } catch (error) {
     return next(
       new AppError(
@@ -624,7 +741,6 @@ export const getCheckoutRates = catchAsync(async (req, res, next) => {
 });
 
 export const createOrderShipment = catchAsync(async (req, res, next) => {
-
   const { orderId } = req.params;
   const {
     packages,
@@ -637,8 +753,6 @@ export const createOrderShipment = catchAsync(async (req, res, next) => {
     totalWeightOunces,
     processingFees,
   } = req.body;
-
-
 
   const order = await Order.findById(orderId).populate("division customer");
   if (!order) return next(new AppError("Order not found in database.", 404));
@@ -660,15 +774,60 @@ export const createOrderShipment = catchAsync(async (req, res, next) => {
       isResidential,
       carrierCode,
       serviceCode,
-      { cartoons, pallets, totalBoxes, totalWeightOunces, processingFees }, // Pass the UI-calculated fees into the shipment generator
+      { cartoons, pallets, totalBoxes, totalWeightOunces, processingFees },
     );
-    res
-      .status(200)
-      .json({
-        status: "success",
-        message: "Shipment successfully created in ShipStation.",
-        data: result,
-      });
+    res.status(200).json({
+      status: "success",
+      message: result.wasUpdatedInPlace
+        ? "Existing ShipStation shipment updated and set to pending."
+        : "Shipment successfully created in ShipStation.",
+      data: result,
+    });
+  } catch (error) {
+    return next(new AppError(`ShipStation Rejected: ${error.message}`, 400));
+  }
+});
+
+export const updateOrderShipment = catchAsync(async (req, res, next) => {
+  const { orderId } = req.params;
+  const {
+    packages,
+    isResidential,
+    carrierCode,
+    serviceCode,
+    cartoons,
+    pallets,
+    totalBoxes,
+    totalWeightOunces,
+    processingFees,
+  } = req.body;
+
+  const order = await Order.findById(orderId).populate("division customer");
+  if (!order) return next(new AppError("Order not found in database.", 404));
+
+  if (order.status !== "Picked") {
+    return next(
+      new AppError('Order status must be "Picked" to update the shipment.', 400),
+    );
+  }
+
+  try {
+    const result = await executeShipmentCreation(
+      order,
+      packages,
+      isResidential,
+      carrierCode,
+      serviceCode,
+      { cartoons, pallets, totalBoxes, totalWeightOunces, processingFees },
+    );
+
+    res.status(200).json({
+      status: "success",
+      message: result.wasUpdatedInPlace
+        ? "Existing ShipStation shipment updated and set to pending."
+        : `Shipment recreated as ${result.order.orderNumber} in ShipStation.`,
+      data: result,
+    });
   } catch (error) {
     return next(new AppError(`ShipStation Rejected: ${error.message}`, 400));
   }
@@ -820,7 +979,12 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     order.shipstationDetails = {
       ...order.shipstationDetails,
       labelId: labelResponse.label_id || labelResponse.labelId,
+      orderStatus: "label_purchased",
     };
+
+    if (!order.shippedAt) {
+      order.shippedAt = new Date();
+    }
 
     // Include subtotal + processing fees + shipping cost cleanly
     const subtotalVal = Number(order.subtotal || 0);
@@ -962,7 +1126,6 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
   }
 });
 
-
 export const downloadOrderLabel = catchAsync(async (req, res, next) => {
   const { orderId } = req.params;
 
@@ -1027,8 +1190,10 @@ export const voidOrderLabel = catchAsync(async (req, res, next) => {
     order.status = "Pending";
     order.shippingDetails.trackingNumber = "";
     order.shippingDetails.shippingCost = 0;
+    order.shippedAt = null;
 
     order.shipstationDetails.labelId = null;
+    order.shipstationDetails.orderStatus = "pending";
     await order.save();
 
     let shipmentTracker = await Shipment.findOne({ order: order._id });
@@ -1043,13 +1208,11 @@ export const voidOrderLabel = catchAsync(async (req, res, next) => {
       await shipmentTracker.save();
     }
 
-    res
-      .status(200)
-      .json({
-        status: "success",
-        message: "Label successfully voided.",
-        data: { order },
-      });
+    res.status(200).json({
+      status: "success",
+      message: "Label successfully voided.",
+      data: { order },
+    });
   } catch (error) {
     return next(
       new AppError(`ShipStation Void Label Error: ${error.message}`, 502),
@@ -1072,13 +1235,17 @@ export const cancelOrderShipment = catchAsync(async (req, res, next) => {
     await cancelShipment(shipmentId);
 
     order.status = "New";
+    order.shipmentCreatedAt = null;
+    order.shippedAt = null;
     order.shipstationDetails.orderId = null;
+    order.shipstationDetails.labelId = null;
     order.shipstationDetails.orderStatus = "cancelled";
     await order.save();
 
     let shipmentTracker = await Shipment.findOne({ order: order._id });
     if (shipmentTracker) {
       shipmentTracker.isShipmentCreated = false;
+      shipmentTracker.isLabelPurchased = false;
       shipmentTracker.currentStatus = "Shipment Cancelled";
       shipmentTracker.statusHistory.push({
         status: "Shipment Cancelled",
@@ -1087,13 +1254,11 @@ export const cancelOrderShipment = catchAsync(async (req, res, next) => {
       await shipmentTracker.save();
     }
 
-    res
-      .status(200)
-      .json({
-        status: "success",
-        message: "Shipment successfully cancelled.",
-        data: { order },
-      });
+    res.status(200).json({
+      status: "success",
+      message: "Shipment successfully cancelled.",
+      data: { order },
+    });
   } catch (error) {
     return next(
       new AppError(`ShipStation Cancel Shipment Error: ${error.message}`, 502),
@@ -1101,12 +1266,10 @@ export const cancelOrderShipment = catchAsync(async (req, res, next) => {
   }
 });
 
-// --- NEW: Fetch Freight Provider Accounts ---
+// --- Fetch Freight Provider Accounts ---
 export const fetchFreightProviders = catchAsync(async (req, res, next) => {
   try {
     const response = await getFreightProviders();
-
-    // Safely extract the array matching your screenshot payload
     const providers = response?.freight_provider_accounts || [];
 
     res.status(200).json({
@@ -1114,6 +1277,18 @@ export const fetchFreightProviders = catchAsync(async (req, res, next) => {
       results: providers.length,
       data: { providers },
     });
+  } catch (error) {
+    return next(new AppError(`ShipStation Error: ${error.message}`, 502));
+  }
+});
+
+export const fetchShipmentById = catchAsync(async (req, res, next) => {
+  const { shipmentId } = req.params;
+  if (!shipmentId) return next(new AppError("Shipment ID is required.", 400));
+
+  try {
+    const shipment = await getShipmentById(shipmentId);
+    res.status(200).json({ status: "success", data: { shipment } });
   } catch (error) {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
   }
