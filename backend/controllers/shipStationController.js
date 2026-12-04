@@ -179,6 +179,143 @@ const buildShipStationShipmentBody = ({
 };
 
 // =====================================================================
+// SHARED HELPER: SYNC SHIPSTATION CANCELLATION -> COBRA ORDER
+// =====================================================================
+
+export const syncOrderCancellationFromShipStation = async (
+  order,
+  prefetchedShipment = null,
+) => {
+  if (!order) return { synced: false, order };
+
+  const shipmentId = order.shipstationDetails?.orderId;
+  const storedSsStatus = String(
+    order.shipstationDetails?.orderStatus || "",
+  ).toLowerCase();
+
+  // Skip if no linked ShipStation shipment, already synced as cancelled, or order is finalized/cancelled
+  if (
+    !shipmentId ||
+    storedSsStatus === "cancelled" ||
+    ["Cancelled", "Delivered", "Billed"].includes(order.status)
+  ) {
+    return { synced: false, order };
+  }
+
+  let liveShipment = prefetchedShipment;
+  if (!liveShipment) {
+    try {
+      liveShipment = await getShipmentById(shipmentId);
+    } catch (err) {
+      console.warn(
+        `[ShipStation Sync] Could not check status for shipment ${shipmentId}:`,
+        err.message,
+      );
+      return { synced: false, order };
+    }
+  }
+
+  const liveStatus = String(
+    liveShipment?.shipment_status || liveShipment?.shipmentStatus || "",
+  ).toLowerCase();
+
+  if (liveStatus !== "cancelled") {
+    return { synced: false, order, shipment: liveShipment };
+  }
+
+  const now = new Date();
+
+  // Atomic conditional update prevents duplicate cancellation / double inventory restock
+  // if getOrder and fetchShipmentById execute concurrently
+  const updatedOrder = await Order.findOneAndUpdate(
+    {
+      _id: order._id,
+      status: { $ne: "Cancelled" },
+      "shipstationDetails.orderStatus": { $ne: "cancelled" },
+    },
+    {
+      $set: {
+        status: "Cancelled",
+        cancelledAt: order.cancelledAt || now,
+        "shipstationDetails.orderStatus": "cancelled",
+        "shipstationDetails.labelId": null,
+      },
+    },
+    { new: true },
+  );
+
+  if (!updatedOrder) {
+    return { synced: false, order, shipment: liveShipment };
+  }
+
+  // Restock inventory for the cancelled order
+  if (Array.isArray(order.items) && order.items.length > 0) {
+    const customerId = order.customer?._id || order.customer;
+    try {
+      await Promise.all(
+        order.items.map(async (item) => {
+          const restockQty = Number(item.quantity) || 1;
+          await Inventory.findOneAndUpdate(
+            {
+              $or: [{ sku: item.sku }, { corporateSku: item.sku }],
+              customer: customerId,
+            },
+            {
+              $inc: { available: restockQty },
+              $push: {
+                auditLedger: {
+                  event: "Order Cancellation Restock",
+                  referenceId: order.orderNumber,
+                  quantityDelta: restockQty,
+                },
+              },
+            },
+            { new: true, runValidators: true },
+          );
+        }),
+      );
+    } catch (invError) {
+      console.error(
+        `[Inventory Sync Warning] Failed to restock on ShipStation cancellation:`,
+        invError.message,
+      );
+    }
+  }
+
+  // Update Shipment tracker record
+  try {
+    const shipmentTracker = await Shipment.findOne({ order: order._id });
+    if (shipmentTracker) {
+      shipmentTracker.isShipmentCreated = false;
+      shipmentTracker.isLabelPurchased = false;
+      shipmentTracker.currentStatus = "Shipment Cancelled";
+      shipmentTracker.shipStationLabelId = "";
+      shipmentTracker.statusHistory.push({
+        status: "Shipment Cancelled",
+        notes:
+          "Shipment cancelled in ShipStation; COBRA order status synced to Cancelled.",
+      });
+      await shipmentTracker.save();
+    }
+  } catch (trackerErr) {
+    console.warn(
+      `[Shipment Tracker Warning] Failed to update tracker on ShipStation cancellation:`,
+      trackerErr.message,
+    );
+  }
+
+  // Reflect updated fields on the passed-in Mongoose document (preserves populated refs)
+  order.status = updatedOrder.status;
+  order.cancelledAt = updatedOrder.cancelledAt;
+  if (order.shipstationDetails) {
+    order.shipstationDetails.orderStatus = "cancelled";
+    order.shipstationDetails.labelId = null;
+  }
+
+  return { synced: true, order, shipment: liveShipment };
+};
+
+// =====================================================================
 // CENTRALIZED CORE LOGIC FOR CREATING / REACTIVATING SHIPMENTS
 // =====================================================================
 
@@ -361,6 +498,7 @@ export const executeShipmentCreation = async (
 
   if (isRecreatingCancelled) {
     order.shippingDetails.trackingNumber = "";
+    order.cancelledAt = null;
   }
 
   // Update internal metrics & fees payload
@@ -1234,29 +1372,68 @@ export const cancelOrderShipment = catchAsync(async (req, res, next) => {
   try {
     await cancelShipment(shipmentId);
 
-    order.status = "New";
-    order.shipmentCreatedAt = null;
+    const shouldRestock = !["Cancelled", "Delivered", "Billed"].includes(
+      order.status,
+    );
+
+    order.status = "Cancelled";
+    order.cancelledAt = order.cancelledAt || new Date();
     order.shippedAt = null;
     order.shipstationDetails.orderId = null;
     order.shipstationDetails.labelId = null;
     order.shipstationDetails.orderStatus = "cancelled";
     await order.save();
 
+    if (shouldRestock && Array.isArray(order.items) && order.items.length > 0) {
+      const customerId = order.customer?._id || order.customer;
+      try {
+        await Promise.all(
+          order.items.map(async (item) => {
+            const restockQty = Number(item.quantity) || 1;
+            await Inventory.findOneAndUpdate(
+              {
+                $or: [{ sku: item.sku }, { corporateSku: item.sku }],
+                customer: customerId,
+              },
+              {
+                $inc: { available: restockQty },
+                $push: {
+                  auditLedger: {
+                    event: "Order Cancellation Restock",
+                    referenceId: order.orderNumber,
+                    quantityDelta: restockQty,
+                  },
+                },
+              },
+              { new: true, runValidators: true },
+            );
+          }),
+        );
+      } catch (invError) {
+        console.error(
+          `[Inventory Sync Warning] Failed to restock:`,
+          invError.message,
+        );
+      }
+    }
+
     let shipmentTracker = await Shipment.findOne({ order: order._id });
     if (shipmentTracker) {
       shipmentTracker.isShipmentCreated = false;
       shipmentTracker.isLabelPurchased = false;
       shipmentTracker.currentStatus = "Shipment Cancelled";
+      shipmentTracker.shipStationLabelId = "";
       shipmentTracker.statusHistory.push({
         status: "Shipment Cancelled",
-        notes: "Shipment was manually cancelled.",
+        notes:
+          "Shipment cancelled in ShipStation; COBRA order marked as Cancelled.",
       });
       await shipmentTracker.save();
     }
 
     res.status(200).json({
       status: "success",
-      message: "Shipment successfully cancelled.",
+      message: "Shipment cancelled in ShipStation and order marked as Cancelled.",
       data: { order },
     });
   } catch (error) {
@@ -1288,7 +1465,39 @@ export const fetchShipmentById = catchAsync(async (req, res, next) => {
 
   try {
     const shipment = await getShipmentById(shipmentId);
-    res.status(200).json({ status: "success", data: { shipment } });
+    const liveStatus = String(
+      shipment?.shipment_status || shipment?.shipmentStatus || "",
+    ).toLowerCase();
+
+    let syncedCancellation = false;
+    let syncedOrder = null;
+
+    // If cancelled on ShipStation, automatically sync the linked COBRA order to Cancelled
+    if (liveStatus === "cancelled") {
+      const linkedOrder = await Order.findOne({
+        "shipstationDetails.orderId": shipmentId,
+      });
+
+      if (linkedOrder) {
+        const syncResult = await syncOrderCancellationFromShipStation(
+          linkedOrder,
+          shipment,
+        );
+        syncedCancellation = syncResult.synced;
+        if (syncResult.synced) {
+          syncedOrder = syncResult.order;
+        }
+      }
+    }
+
+    res.status(200).json({
+      status: "success",
+      data: {
+        shipment,
+        syncedCancellation,
+        ...(syncedOrder ? { order: syncedOrder } : {}),
+      },
+    });
   } catch (error) {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
   }

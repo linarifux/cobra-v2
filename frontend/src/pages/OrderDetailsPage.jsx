@@ -233,15 +233,44 @@ export default function OrderDetailsPage() {
     }
   }, [currentOrder?.customer, dispatch]);
 
-  // Fetch live ShipStation shipment status whenever an order has a linked ShipStation shipment ID
+  // Fetch live ShipStation shipment status and refresh COBRA if a fresh ShipStation cancellation was synced
   useEffect(() => {
+    let isMounted = true;
+
     if (ssOrderId) {
+      const wasUnsyncedInCobra =
+        String(ssData?.orderStatus || '').toLowerCase() !== 'cancelled' &&
+        currentOrder?.status !== 'Cancelled';
+
       dispatch(
         fetchShipStationShipmentById({ shipmentId: ssOrderId, forceRefresh: true })
-      );
+      )
+        .unwrap()
+        .then((res) => {
+          if (!isMounted) return;
+          const fetchedStatus = String(
+            res?.shipment?.shipment_status || res?.shipment?.shipmentStatus || ''
+          ).toLowerCase();
+
+          if (fetchedStatus === 'cancelled' && wasUnsyncedInCobra && currentOrder?._id) {
+            setOrderStatus('Cancelled');
+            setCancelledAt(formatDatetimeLocal(new Date().toISOString()));
+            toast.info('Order cancelled on ShipStation — status updated to Cancelled in COBRA.');
+            dispatch(fetchOrderById(currentOrder._id));
+            dispatch(fetchOrders({}));
+            dispatch(fetchInventory());
+          }
+        })
+        .catch(() => {
+          // Non-fatal: UI continues using stored order details
+        });
     } else {
       dispatch(clearSelectedShipment());
     }
+
+    return () => {
+      isMounted = false;
+    };
   }, [ssOrderId, dispatch]);
 
   const processingFeesPreview = useMemo(() => {
@@ -1071,8 +1100,9 @@ export default function OrderDetailsPage() {
       processingFees: processingFeesPreview
     };
 
-    // 2. Prepare Database Update Payload (ensure shipmentCreatedAt is stamped)
+    // 2. Prepare Database Update Payload (ensure status & shipmentCreatedAt are saved)
     const updatePayload = {
+      status: 'Picked',
       shipmentCreatedAt: shipmentCreatedAt
         ? new Date(shipmentCreatedAt).toISOString()
         : new Date().toISOString(),
@@ -1331,17 +1361,20 @@ export default function OrderDetailsPage() {
   };
 
   const handleCancelShipment = async () => {
-    if (!window.confirm("Are you sure you want to cancel the ShipStation shipment?")) return;
+    if (!window.confirm("Are you sure you want to cancel the ShipStation shipment? This will also mark the order as Cancelled in COBRA.")) return;
     setIsCancellingShipment(true);
     try {
-      await dispatch(cancelOrderShipment(currentOrder._id)).unwrap();
-      toast.success("Shipment successfully cancelled.");
-      setOrderStatus('New');
-      setShipmentCreatedAt('');
+      const res = await dispatch(cancelOrderShipment(currentOrder._id)).unwrap();
+      const updatedOrder = res?.data?.order || res?.order || res;
+      toast.success("Shipment cancelled in ShipStation and order marked as Cancelled.");
+      setOrderStatus('Cancelled');
       setShippedAt('');
+      setCancelledAt(formatDatetimeLocal(updatedOrder?.cancelledAt || new Date().toISOString()));
       setFulfillOpen(false);
       dispatch(invalidateShipStationShipmentCache());
       dispatch(fetchOrderById(currentOrder._id));
+      dispatch(fetchOrders({}));
+      dispatch(fetchInventory());
     } catch (err) {
       toast.error("Failed to cancel shipment", { description: typeof err === 'string' ? err : err.message });
     } finally {
@@ -1393,27 +1426,43 @@ export default function OrderDetailsPage() {
         setFulfillOpen={setFulfillOpen}
       />
 
-      {/* Alert when ShipStation shipment is cancelled while COBRA order is Picked */}
-      {isShipStationCancelled && orderStatus === 'Picked' && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-2xl border bg-amber-50/90 border-amber-200 text-amber-900 backdrop-blur-xl shadow-sm">
+      {/* Alert when ShipStation shipment is cancelled */}
+      {isShipStationCancelled && (orderStatus === 'Picked' || orderStatus === 'Cancelled') && (
+        <div
+          className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-2xl border backdrop-blur-xl shadow-sm ${
+            orderStatus === 'Picked'
+              ? 'bg-amber-50/90 border-amber-200 text-amber-900'
+              : 'bg-rose-50/90 border-rose-200 text-rose-900'
+          }`}
+        >
           <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-            <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+            <AlertTriangle
+              size={16}
+              className={`shrink-0 mt-0.5 sm:mt-0 ${
+                orderStatus === 'Picked' ? 'text-amber-600' : 'text-rose-600'
+              }`}
+            />
             <div className="text-xs min-w-0">
               <p className="font-black uppercase tracking-wider text-[10px]">
-                ShipStation Shipment Cancelled ({ssOrderId})
+                ShipStation Shipment Cancelled
               </p>
               <p className="text-[11px] font-medium opacity-85">
-                This order is marked Picked in COBRA, but its shipment is cancelled in ShipStation. Recreate the shipment to update details and mark it pending again.
+                {orderStatus === 'Picked'
+                  ? 'This order is marked Picked in COBRA, but its shipment is cancelled in ShipStation. Recreate the shipment to push updated details as pending.'
+                  : 'This shipment was cancelled in ShipStation and the COBRA order has been marked Cancelled. To recreate the shipment, change the order status back to Picked.'}
               </p>
             </div>
           </div>
-          <button
-            onClick={() => setCreateShipmentModalOpen(true)}
-            disabled={isSaving || isCreatingShipment}
-            className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 text-white text-[10px] font-black uppercase tracking-widest hover:bg-amber-700 transition-all shadow-sm disabled:opacity-60 shrink-0"
-          >
-            <RefreshCw size={12} /> Recreate Shipment
-          </button>
+
+          {orderStatus === 'Picked' && (
+            <button
+              onClick={() => setCreateShipmentModalOpen(true)}
+              disabled={isSaving || isCreatingShipment}
+              className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 text-white text-[10px] font-black uppercase tracking-widest hover:bg-amber-700 transition-all shadow-sm disabled:opacity-60 shrink-0"
+            >
+              <RefreshCw size={12} /> Recreate Shipment
+            </button>
+          )}
         </div>
       )}
 

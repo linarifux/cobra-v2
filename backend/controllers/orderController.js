@@ -6,6 +6,7 @@ import User from '../models/User.js';
 import { catchAsync } from '../utils/catchAsync.js';
 import AppError from '../utils/AppError.js';
 import { cancelShipment, voidLabel } from '../services/shipStationService.js';
+import { syncOrderCancellationFromShipStation } from './shipStationController.js';
 import {
   sendPendingOrderEmail,
   sendOrderConfirmationEmail,
@@ -597,6 +598,9 @@ export const getOrder = catchAsync(async (req, res, next) => {
       }
     }
   }
+
+  // Automatically sync COBRA order to Cancelled if its ShipStation shipment was cancelled externally
+  await syncOrderCancellationFromShipStation(order);
 
   res.status(200).json({ status: 'success', data: { order } });
 });

@@ -196,7 +196,7 @@ export default function ShippingPanel({
 
                          return activeServices.map(service => (
                            <option key={`${cId}-${service.serviceCode}`} value={`${cId}|${cType}|${service.serviceCode}`}>
-                             {carrier.accountNumber} - {cType.toUpperCase()} - {service.serviceName}
+                             {String(carrier.accountName).trim().split(/\s+/)[0]} - {cType.toUpperCase()} - {service.serviceName}
                            </option>
                          ));
                        })}
@@ -210,7 +210,7 @@ export default function ShippingPanel({
                          
                          return (
                            <option key={`${cId}-${serviceCode}`} value={`${cId}|${cType}|${serviceCode}`}>
-                             LTL FREIGHT: {fp.accountName} ({fp.providerCode})
+                             LTL FREIGHT: {String(fp.accountName).trim().split(/\s+/)[0]} ({fp.providerCode})
                            </option>
                          );
                        })}
@@ -237,7 +237,7 @@ export default function ShippingPanel({
          ) : (
              <div className="text-sm font-bold text-slate-900 min-w-0 flex flex-col justify-between h-full mt-auto">
                  <div>
-                   <p className="truncate text-slate-800 tracking-tight">{shipping.carrierType ? shipping.carrierType.toUpperCase() : 'No Carrier'} {shipping.serviceCode && `- ${shipping.serviceCode}`}</p>
+                   <p className="truncate text-slate-800 tracking-tight">{String(shipping.carrierType).trim().split(/\s+/)[0] ? String(shipping.carrierType).trim().split(/\s+/)[0].toUpperCase() : 'No Carrier'} {shipping.serviceCode && `- ${shipping.serviceCode}`}</p>
                    <p className="text-slate-400 font-medium text-xs mt-1 border-b border-slate-100 pb-2">Cost: ${Number(shipping.shippingCost).toFixed(2)}</p>
                  </div>
                  
