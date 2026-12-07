@@ -11,7 +11,8 @@ const INITIAL_FORM_STATE = {
   category1: '', category2: '', category3: '', typePiece: '', 
   locations: [], 
   admin: false, offWeb: false, status: 'Active', price: 0, price2: 0,
-  weight: 0, 
+  weight: 0,
+  length: 0, width: 0, height: 0,
   min: 0, max: 0, lowPoint: 0, lowPoint2: 0, openOrders: 0, available: 0,
   qtyLastReceived: 0, dateLastReceived: '', productImage: '', customer: ''
 };
@@ -96,7 +97,10 @@ export default function InventoryFormPanel({
         status: itemToEdit.status || 'Active',
         price: itemToEdit.price || 0,
         price2: itemToEdit.price2 || 0,
-        weight: itemToEdit.weight || 0, 
+        weight: itemToEdit.weight || 0,
+        length: itemToEdit.length ?? 0,
+        width: itemToEdit.width ?? 0,
+        height: itemToEdit.height ?? 0,
         min: itemToEdit.min || 0,
         max: itemToEdit.max || 0,
         lowPoint: itemToEdit.lowPoint || 0,
@@ -235,7 +239,10 @@ export default function InventoryFormPanel({
       itemName: formData.description,
       price: Number(formData.price) || 0,
       price2: Number(formData.price2) || 0,
-      weight: Number(formData.weight) || 0, 
+      weight: Number(formData.weight) || 0,
+      length: Math.max(0, Number(formData.length) || 0),
+      width: Math.max(0, Number(formData.width) || 0),
+      height: Math.max(0, Number(formData.height) || 0),
       min: Number(formData.min) || 0,
       max: Number(formData.max) || 0,
       lowPoint: Number(formData.lowPoint) || 0,
@@ -516,6 +523,45 @@ export default function InventoryFormPanel({
                     />
                     <span className="text-xs font-bold text-slate-400 pr-3 select-none">oz</span>
                   </div>
+                </div>
+              </div>
+
+              {/* DIMENSIONS INPUT (L x W x H in inches) */}
+              <div className="flex items-center">
+                <label className="w-1/3 text-sm font-semibold text-slate-600 leading-tight">
+                  Dimensions<br />
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">L × W × H (in)</span>
+                </label>
+                <div className="w-2/3 grid grid-cols-3 gap-2">
+                  {[
+                    { key: 'length', tag: 'L' },
+                    { key: 'width', tag: 'W' },
+                    { key: 'height', tag: 'H' },
+                  ].map(({ key, tag }) => (
+                    <div
+                      key={key}
+                      className="flex items-center border border-slate-300 rounded-[4px] focus-within:border-brand-gold focus-within:ring-1 focus-within:ring-brand-gold bg-white transition-all overflow-hidden shadow-inner"
+                    >
+                      <span className="text-[10px] font-black text-slate-400 pl-2 select-none">
+                        {tag}
+                      </span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={formData[key]}
+                        onChange={(e) =>
+                          setFormData({ ...formData, [key]: e.target.value })
+                        }
+                        className="w-full min-w-0 bg-transparent px-1.5 py-1.5 text-sm text-slate-800 outline-none text-center"
+                        placeholder="0"
+                        disabled={isSubmitting}
+                      />
+                      <span className="text-[10px] font-bold text-slate-400 pr-2 select-none">
+                        in
+                      </span>
+                    </div>
+                  ))}
                 </div>
               </div>
 

@@ -48,6 +48,11 @@ const inventorySchema = new mongoose.Schema(
     description2: { type: String, trim: true },
     hssCode: { type: String, trim: true },
     typePiece: { type: String, trim: true },
+
+    // -- product dimensions, stored in inches for ShipStation compatibility
+    length: { type: Number, default: 0, min: 0 },
+    width: { type: Number, default: 0, min: 0 },
+    height: { type: Number, default: 0, min: 0 },
     
     // --- Physical Attributes ---
     weight: { 

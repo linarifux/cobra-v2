@@ -2,6 +2,30 @@ import Inventory from '../models/Inventory.js';
 import { catchAsync } from '../utils/catchAsync.js';
 import AppError from '../utils/AppError.js';
 
+// Helper: sanitize and validate ShipStation dimensions (in inches)
+const normalizeDimensions = (body) => {
+  const dimensionFields = ['length', 'width', 'height'];
+
+  for (const field of dimensionFields) {
+    if (Object.prototype.hasOwnProperty.call(body, field)) {
+      const raw = body[field];
+
+      if (raw === '' || raw === null || raw === undefined) {
+        body[field] = 0;
+      } else {
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed < 0) {
+          throw new AppError(
+            `Invalid ${field} value. Dimensions must be a non-negative number in inches.`,
+            400
+          );
+        }
+        body[field] = parsed;
+      }
+    }
+  }
+};
+
 // @desc    Create new inventory item
 // @route   POST /api/v1/inventory
 // @route   POST /api/v1/customers/:customerId/inventory
@@ -10,7 +34,6 @@ export const createInventory = catchAsync(async (req, res, next) => {
   if (!req.body.customer && req.params.customerId) {
     req.body.customer = req.params.customerId;
   }
-  
 
   // PROACTIVE ERROR HANDLING: Prevent Duplicate Product Codes
   if (req.body.productCode) {
@@ -20,6 +43,8 @@ export const createInventory = catchAsync(async (req, res, next) => {
     }
   }
 
+  // Normalize length, width, and height before creation
+  normalizeDimensions(req.body);
 
   // Automatically inject the initial baseline ledger entry if stock is provided
   if (req.body.available > 0 && (!req.body.auditLedger || req.body.auditLedger.length === 0)) {
@@ -32,16 +57,16 @@ export const createInventory = catchAsync(async (req, res, next) => {
 
   const inventory = await Inventory.create(req.body);
 
-  // Populate relational data (including new locations array)
+  // Populate relational data (including locations array)
   await inventory.populate([
     { path: 'customer', select: 'customerName' },
     { path: 'division', select: 'divisionName divisionCode' },
     { path: 'category1', select: 'categoryName hierarchyDepth' },
     { path: 'category2', select: 'categoryName hierarchyDepth' },
     { path: 'category3', select: 'categoryName hierarchyDepth' },
-    { path: 'locations', select: 'designation storageCategory level' } // <--- NEW
+    { path: 'locations', select: 'designation storageCategory level' }
   ]);
-  
+
   res.status(201).json({
     status: 'success',
     data: { inventory }
@@ -63,7 +88,7 @@ export const getAllInventory = catchAsync(async (req, res, next) => {
     .populate('category1', 'categoryName')
     .populate('category2', 'categoryName')
     .populate('category3', 'categoryName')
-    .populate('locations', 'designation storageCategory level') // <--- NEW
+    .populate('locations', 'designation storageCategory level')
     .sort('-createdAt');
 
   res.status(200).json({
@@ -82,7 +107,7 @@ export const getInventoryById = catchAsync(async (req, res, next) => {
     .populate('category1', 'categoryName')
     .populate('category2', 'categoryName')
     .populate('category3', 'categoryName')
-    .populate('locations', 'designation storageCategory level'); // <--- NEW
+    .populate('locations', 'designation storageCategory level');
 
   if (!inventory) {
     return next(new AppError('No inventory item found with that ID', 404));
@@ -114,16 +139,19 @@ export const updateInventory = catchAsync(async (req, res, next) => {
     return next(new AppError('No inventory item found with that ID', 404));
   }
 
+  // Normalize length, width, and height before applying updates
+  normalizeDimensions(req.body);
+
   // Handle manual stock adjustments pushing to the ledger
   if (req.body.available !== undefined && req.body.available !== inventoryToUpdate.available) {
     const delta = req.body.available - inventoryToUpdate.available;
-    
+
     inventoryToUpdate.auditLedger.push({
       event: req.body.updateReason || 'Manual Adjustment',
       referenceId: req.body.updateReference || `ADJ-${Date.now().toString().slice(-6)}`,
       quantityDelta: delta
     });
-    
+
     inventoryToUpdate.lastAuditedAt = Date.now();
     if (req.user && req.user.name) {
       inventoryToUpdate.lastAuditedBy = req.user.name;
@@ -163,9 +191,6 @@ export const deleteInventory = catchAsync(async (req, res, next) => {
     data: null
   });
 });
-
-
-
 
 // @desc    Get single inventory item by Division ID and Corporate SKU
 // @route   GET /api/v1/inventory/lookup/division/:divisionId/sku/:corporateSku
