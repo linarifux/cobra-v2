@@ -61,6 +61,7 @@ const orderSchema = new mongoose.Schema(
       ],
       default: 'New',
     },
+    // order type, might add woocommerce later
     orderType: {
       type: String,
       enum: ['WEBORD', 'TRANSFER', 'PRODUCTION', 'SCRAP', 'TRADESHOW'],
