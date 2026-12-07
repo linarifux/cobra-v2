@@ -2,7 +2,15 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { toast } from 'sonner';
-import { Loader2, RefreshCw, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import {
+  Loader2,
+  RefreshCw,
+  AlertTriangle,
+  CheckCircle2,
+  ShoppingBag,
+  Copy,
+  Check,
+} from 'lucide-react';
 
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -145,6 +153,7 @@ export default function OrderDetailsPage() {
   // --- NetSuite Fulfillment Sync & Label State ---
   const [netSuiteSyncState, setNetSuiteSyncState] = useState({ synced: false, error: null });
   const [purchasedLabelId, setPurchasedLabelId] = useState(null);
+  const [copiedWooRef, setCopiedWooRef] = useState(false);
 
   const [fulfillOpen, setFulfillOpen] = useState(false);
   const [cartoonsCount, setCartoonsCount] = useState(0);
@@ -199,7 +208,25 @@ export default function OrderDetailsPage() {
   // Treat a ShipStation-cancelled shipment as needing re-creation when COBRA is Picked
   const isShipmentCreated = Boolean(ssOrderId) && !isShipStationCancelled;
   const isNetSuiteOrder = currentOrder?.orderSource === 'NETSUITE';
+  const isWooCommerceOrder = currentOrder?.orderSource === 'WOOCOMMERCE';
+  const wooOrderNumber =
+    currentOrder?.legacyNumber ||
+    ssData?.orderKey ||
+    ssData?.externalShipmentId ||
+    '';
   const isSyncingNetSuite = nsFulfillmentStatus === 'loading';
+
+  const handleCopyWooOrderNumber = async () => {
+    if (!wooOrderNumber) return;
+    try {
+      await navigator.clipboard.writeText(String(wooOrderNumber));
+      setCopiedWooRef(true);
+      toast.success(`Copied ShipStation / Woo Order # ${wooOrderNumber}`);
+      setTimeout(() => setCopiedWooRef(false), 1800);
+    } catch {
+      toast.error('Failed to copy order number.');
+    }
+  };
 
   // For NetSuite orders, keep shippingCost at 0 until ShipStation creates the label
   const effectiveShippingCost =
@@ -224,7 +251,7 @@ export default function OrderDetailsPage() {
 
   const orderCreatorName = orderCreator
     ? (orderCreator.name || orderCreator.firstName || orderCreator.email)
-    : (isNetSuiteOrder ? 'NetSuite Import' : null);
+    : (isNetSuiteOrder ? 'NetSuite Import' : isWooCommerceOrder ? 'WooCommerce Import' : null);
 
   useEffect(() => {
     const customerId = currentOrder?.customer?._id || currentOrder?.customer;
@@ -1562,6 +1589,52 @@ export default function OrderDetailsPage() {
             orderCreatorName={orderCreatorName}
             creationDate={creationDate}
           />
+
+          {isWooCommerceOrder && (
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-sky-50/80 border border-sky-200/80 px-5 py-3.5 rounded-2xl backdrop-blur-xl shadow-sm">
+              <div className="flex flex-wrap items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                  <ShoppingBag size={16} />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-black uppercase tracking-widest text-sky-700">
+                      ShipStation / WooCommerce Order #
+                    </span>
+                    {wooOrderNumber ? (
+                      <button
+                        type="button"
+                        onClick={handleCopyWooOrderNumber}
+                        title="Click to copy ShipStation / WooCommerce Order #"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-white border border-sky-200 text-slate-900 font-mono text-xs font-black hover:border-sky-400 transition-colors cursor-pointer"
+                      >
+                        <span>{wooOrderNumber}</span>
+                        {copiedWooRef ? (
+                          <Check size={12} className="text-emerald-600" />
+                        ) : (
+                          <Copy size={12} className="text-sky-600" />
+                        )}
+                      </button>
+                    ) : (
+                      <span className="text-xs font-bold text-slate-500">N/A</span>
+                    )}
+                  </div>
+                  <p className="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">
+                    {currentOrder.customer?.customerName || 'WooCommerce Store'}
+                    {currentOrder.division?.divisionName
+                      ? ` • ${currentOrder.division.divisionName}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+
+              {liveShipStationStatus && (
+                <span className="text-[10px] font-black uppercase tracking-widest px-2.5 py-1 rounded-lg bg-white/90 border border-sky-200 text-sky-800 shrink-0">
+                  ShipStation: {liveShipStationStatus}
+                </span>
+              )}
+            </div>
+          )}
 
           {isNetSuiteOrder && (
             <NetSuiteOrderMetadataBar

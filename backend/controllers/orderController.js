@@ -6,7 +6,10 @@ import User from '../models/User.js';
 import { catchAsync } from '../utils/catchAsync.js';
 import AppError from '../utils/AppError.js';
 import { cancelShipment, voidLabel } from '../services/shipStationService.js';
-import { syncOrderCancellationFromShipStation } from './shipStationController.js';
+import {
+  syncOrderCancellationFromShipStation,
+  syncShipmentDivisionTag,
+} from './shipStationController.js';
 import {
   sendPendingOrderEmail,
   sendOrderConfirmationEmail,
@@ -471,7 +474,7 @@ export const createOrder = catchAsync(async (req, res, next) => {
 
   await order.populate([
     { path: 'customer', select: 'customerName contactEmail' },
-    { path: 'division', select: 'divisionName divisionCode' },
+    { path: 'division', select: 'divisionName divisionCode tagName' },
     { path: 'user', select: 'name firstName lastName email' },
   ]);
 
@@ -549,7 +552,7 @@ export const getAllOrders = catchAsync(async (req, res, next) => {
 
   const orders = await Order.find(filter)
     .populate('customer', 'customerName contactEmail')
-    .populate('division', 'divisionName divisionCode')
+    .populate('division', 'divisionName divisionCode tagName')
     .populate('user', 'name firstName lastName email')
     .populate('shippingDetails.carrierId', 'carrierType accountName')
     .sort('-createdAt');
@@ -566,7 +569,7 @@ export const getOrder = catchAsync(async (req, res, next) => {
       'customer',
       '_id carrierConfigurations customerName contactEmail contactNumber address',
     )
-    .populate('division', 'divisionName divisionCode address')
+    .populate('division', 'divisionName divisionCode tagName address')
     .populate('user', 'name firstName lastName email phone')
     .populate('shippingDetails.carrierId', 'carrierType accountName');
 
@@ -639,6 +642,8 @@ export const updateOrder = catchAsync(async (req, res, next) => {
       }
     }
   }
+
+  const previousDivisionId = String(order.division?._id || order.division || '');
 
   // Prevent accidentally blanking out orderNumber during updates
   if (Object.prototype.hasOwnProperty.call(req.body, 'orderNumber')) {
@@ -764,9 +769,26 @@ export const updateOrder = catchAsync(async (req, res, next) => {
     runValidators: true,
   })
     .populate('customer', 'customerName')
-    .populate('division', 'divisionName divisionCode')
+    .populate('division', 'divisionName divisionCode tagName')
     .populate('user', 'name firstName lastName email releasePendingOrders')
     .populate('shippingDetails.carrierId', 'carrierType accountName');
+
+  // If the order's division changed while an active pending ShipStation shipment exists, sync the new division tag
+  const nextDivisionId = String(order.division?._id || order.division || '');
+  const activeShipmentId = order.shipstationDetails?.orderId;
+  const activeSsStatus = String(
+    order.shipstationDetails?.orderStatus || '',
+  ).toLowerCase();
+
+  if (
+    activeShipmentId &&
+    activeSsStatus !== 'cancelled' &&
+    order.status !== 'Cancelled' &&
+    nextDivisionId &&
+    nextDivisionId !== previousDivisionId
+  ) {
+    await syncShipmentDivisionTag(activeShipmentId, order);
+  }
 
   // --- EMAIL TRIGGER LOGIC FOR UPDATES ---
   const orderUser = order.user;
@@ -943,7 +965,7 @@ export const getOrdersByUserId = catchAsync(async (req, res, next) => {
 
   const orders = await Order.find(filter)
     .populate('customer', 'customerName contactEmail')
-    .populate('division', 'divisionName divisionCode')
+    .populate('division', 'divisionName divisionCode tagName')
     .populate('user', 'name firstName lastName email')
     .populate('shippingDetails.carrierId', 'carrierType accountName')
     .sort('-createdAt');

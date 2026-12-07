@@ -5,7 +5,7 @@ import Inventory from '../models/Inventory.js';
 import { catchAsync } from '../utils/catchAsync.js';
 import AppError from '../utils/AppError.js';
 import { createTag } from '../services/shipStationService.js';
-import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import crypto from 'crypto';
 import path from 'path';
 
@@ -18,6 +18,24 @@ const s3 = new S3Client({
   },
 });
 
+// Helper: safely sync a division tag to ShipStation without blocking DB saves
+const syncDivisionTagToShipStation = async (tagString, divisionId) => {
+  const cleanedTag = String(tagString || '').trim();
+  if (!cleanedTag) return;
+
+  try {
+    await createTag({
+      name: cleanedTag,
+      color: '#3b82f6',
+    });
+  } catch (ssError) {
+    console.error(
+      `[ShipStation Warning]: Failed to sync tag "${cleanedTag}" for division ${divisionId}`,
+      ssError.message,
+    );
+  }
+};
+
 // @desc    Upload division logo to S3
 // @route   PUT /api/v1/divisions/:id/logo
 export const uploadDivisionLogo = catchAsync(async (req, res, next) => {
@@ -28,10 +46,12 @@ export const uploadDivisionLogo = catchAsync(async (req, res, next) => {
   // Authorization Check
   if (req.user && req.user.role !== 'admin' && req.user.role !== 'super_admin') {
     const isAuthorized = req.user.divisions.some(
-      (assignedId) => assignedId.toString() === req.params.id
+      (assignedId) => assignedId.toString() === req.params.id,
     );
     if (!isAuthorized) {
-      return next(new AppError('You do not have permission to modify this division.', 403));
+      return next(
+        new AppError('You do not have permission to modify this division.', 403),
+      );
     }
   }
 
@@ -51,8 +71,6 @@ export const uploadDivisionLogo = catchAsync(async (req, res, next) => {
     Key: s3FileName,
     Body: req.file.buffer,
     ContentType: req.file.mimetype,
-    // Note: ACL 'public-read' requires bucket settings to allow public access.
-  
   };
 
   // Upload to S3
@@ -70,12 +88,12 @@ export const uploadDivisionLogo = catchAsync(async (req, res, next) => {
   await division.populate('customer', 'customerName contactEmail');
   await division.populate({
     path: 'users',
-    select: 'name email role portal isActive'
+    select: 'name email role portal isActive',
   });
 
   res.status(200).json({
     status: 'success',
-    data: { division }
+    data: { division },
   });
 });
 
@@ -88,6 +106,10 @@ export const createDivision = catchAsync(async (req, res, next) => {
     req.body.customer = req.params.customerId;
   }
 
+  if (Object.prototype.hasOwnProperty.call(req.body, 'tagName')) {
+    req.body.tagName = String(req.body.tagName ?? '').trim();
+  }
+
   const division = await Division.create(req.body);
 
   // Populate customer before returning
@@ -96,22 +118,13 @@ export const createDivision = catchAsync(async (req, res, next) => {
   // ==========================================
   // SHIPSTATION INTEGRATION: Auto-Create Tag
   // ==========================================
-  try {
-    const tagString = division.divisionCode || division.divisionName;
-    if (tagString) {
-      await createTag({
-        name: tagString,
-        color: '#3b82f6' // Default Blue (can be changed to any hex)
-      });
-    }
-  } catch (ssError) {
-    // Log the error but do not fail the division creation
-    console.error(`[ShipStation Warning]: Failed to create tag for division ${division._id}`, ssError.message);
-  }
+  const tagString =
+    division.tagName || division.divisionCode || division.divisionName;
+  await syncDivisionTagToShipStation(tagString, division._id);
 
   res.status(201).json({
     status: 'success',
-    data: { division }
+    data: { division },
   });
 });
 
@@ -120,7 +133,7 @@ export const createDivision = catchAsync(async (req, res, next) => {
 // @route   GET /api/v1/customers/:customerId/divisions
 export const getAllDivisions = catchAsync(async (req, res, next) => {
   let filter = {};
-  
+
   // Support fetching exclusively for one customer
   if (req.params.customerId) {
     filter.customer = req.params.customerId;
@@ -134,17 +147,17 @@ export const getAllDivisions = catchAsync(async (req, res, next) => {
   }
 
   const divisions = await Division.find(filter)
-    .populate('customer', 'customerName contactEmail') 
+    .populate('customer', 'customerName contactEmail')
     .populate({
       path: 'users',
-      select: 'name email role portal isActive'
+      select: 'name email role portal isActive',
     })
     .sort('divisionName');
 
   res.status(200).json({
     status: 'success',
     results: divisions.length,
-    data: { divisions }
+    data: { divisions },
   });
 });
 
@@ -155,7 +168,7 @@ export const getDivision = catchAsync(async (req, res, next) => {
     .populate('customer', 'customerName contactEmail')
     .populate({
       path: 'users',
-      select: 'name email role portal isActive'
+      select: 'name email role portal isActive',
     });
 
   if (!division) {
@@ -167,54 +180,81 @@ export const getDivision = catchAsync(async (req, res, next) => {
   // ==========================================
   if (req.user && req.user.role !== 'admin' && req.user.role !== 'super_admin') {
     const isAuthorized = req.user.divisions.some(
-      (assignedId) => assignedId.toString() === division._id.toString()
+      (assignedId) => assignedId.toString() === division._id.toString(),
     );
-    
+
     if (!isAuthorized) {
-      return next(new AppError('You do not have permission to access this division workspace.', 403));
+      return next(
+        new AppError(
+          'You do not have permission to access this division workspace.',
+          403,
+        ),
+      );
     }
   }
 
   res.status(200).json({
     status: 'success',
-    data: { division }
+    data: { division },
   });
 });
 
-// @desc    Update a division
+// @desc    Update a division (supports updating tagName + syncing tag to ShipStation)
 // @route   PUT /api/v1/divisions/:id
 export const updateDivision = catchAsync(async (req, res, next) => {
   // Check authorization before allowing update
   if (req.user && req.user.role !== 'admin' && req.user.role !== 'super_admin') {
     const isAuthorized = req.user.divisions.some(
-      (assignedId) => assignedId.toString() === req.params.id
+      (assignedId) => assignedId.toString() === req.params.id,
     );
     if (!isAuthorized) {
-      return next(new AppError('You do not have permission to modify this division.', 403));
+      return next(
+        new AppError('You do not have permission to modify this division.', 403),
+      );
     }
   }
 
+  const existingDivision = await Division.findById(req.params.id);
+  if (!existingDivision) {
+    return next(new AppError('No division found with that ID', 404));
+  }
+
+  const updatePayload = { ...req.body };
+  const hasTagUpdate = Object.prototype.hasOwnProperty.call(
+    updatePayload,
+    'tagName',
+  );
+
+  if (hasTagUpdate) {
+    updatePayload.tagName = String(updatePayload.tagName ?? '').trim();
+  }
+
   const division = await Division.findByIdAndUpdate(
-    req.params.id, 
-    req.body, 
+    req.params.id,
+    updatePayload,
     {
       new: true,
-      runValidators: true 
-    }
+      runValidators: true,
+    },
   )
-  .populate('customer', 'customerName contactEmail')
-  .populate({
-    path: 'users',
-    select: 'name email role portal isActive'
-  });
+    .populate('customer', 'customerName contactEmail')
+    .populate({
+      path: 'users',
+      select: 'name email role portal isActive',
+    });
 
-  if (!division) {
-    return next(new AppError('No division found with that ID', 404));
+  // If a new/changed tagName was saved, ensure it exists in ShipStation as well
+  if (
+    hasTagUpdate &&
+    division.tagName &&
+    division.tagName !== existingDivision.tagName
+  ) {
+    await syncDivisionTagToShipStation(division.tagName, division._id);
   }
 
   res.status(200).json({
     status: 'success',
-    data: { division }
+    data: { division },
   });
 });
 
@@ -223,7 +263,9 @@ export const updateDivision = catchAsync(async (req, res, next) => {
 export const deleteDivision = catchAsync(async (req, res, next) => {
   // Restrict destructive actions to system administrators
   if (req.user && req.user.role !== 'admin' && req.user.role !== 'super_admin') {
-    return next(new AppError('Only system administrators can delete divisions.', 403));
+    return next(
+      new AppError('Only system administrators can delete divisions.', 403),
+    );
   }
 
   const division = await Division.findById(req.params.id);
@@ -243,6 +285,6 @@ export const deleteDivision = catchAsync(async (req, res, next) => {
 
   res.status(204).json({
     status: 'success',
-    data: null
+    data: null,
   });
 });

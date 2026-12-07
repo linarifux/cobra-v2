@@ -37,6 +37,12 @@ const divisionSchema = new mongoose.Schema(
       default: ''
     },
 
+    tagName: {
+      type: String,
+      trim: true,
+      required: false,
+    },
+
     address: {
       line1: { type: String, trim: true },
       line2: { type: String, trim: true },

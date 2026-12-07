@@ -1,5 +1,9 @@
+import dotenv from "dotenv";
+dotenv.config();
+
 import { executeNetSuiteOrderFulfillment } from "./netsuiteController.js";
 import Order from "../models/Order.js";
+import Division from "../models/Division.js";
 import Inventory from "../models/Inventory.js";
 import Carrier from "../models/Carrier.js";
 import Shipment from "../models/Shipment.js";
@@ -20,10 +24,12 @@ import {
   createLabelForShipment,
   fetchLabelBufferAsBase64,
   addTagToShipment,
+  removeTagFromShipment,
   getRateShoppers,
   getRatesWithShipmentId,
   getFreightProviders,
   getShipmentById,
+  getShipmentsByStoreId,
 } from "../services/shipStationService.js";
 
 // Fallback to 08036 if not set in .env
@@ -86,7 +92,98 @@ const mapPackages = (packages, totalWeightInOunces = 16) => {
   ];
 };
 
+// --- HELPER: Resolve Division Tag from MongoDB (Prioritizes Division.tagName) ---
+const resolveDivisionTagInfo = async (order) => {
+  const divObj =
+    order?.division && typeof order.division === "object"
+      ? order.division
+      : null;
+  const divisionId = divObj?._id || order?.division;
+
+  let divisionDoc = divObj;
+
+  // Always fetch fresh tagName from DB if missing or division is unpopulated
+  if (divisionId && !divObj?.tagName) {
+    const freshDivision = await Division.findById(divisionId).select(
+      "tagName divisionCode divisionName",
+    );
+    if (freshDivision) {
+      divisionDoc = freshDivision;
+    }
+  }
+
+  const tagName = String(divisionDoc?.tagName || "").trim();
+  const divisionCode = String(divisionDoc?.divisionCode || "").trim();
+  const divisionName = String(divisionDoc?.divisionName || "").trim();
+
+  const desiredTag = tagName || divisionCode || divisionName || "";
+
+  // Collect fallback tags that should be cleaned up if a custom tagName is now set
+  const staleCandidates = [divisionCode, divisionName].filter(
+    (candidate) => candidate && candidate !== desiredTag,
+  );
+
+  return { desiredTag, staleCandidates };
+};
+
+// --- HELPER: Attach Division Tag via ShipStation v2 Tag Endpoints ---
+export const syncShipmentDivisionTag = async (
+  shipmentId,
+  order,
+  existingShipmentTags = [],
+) => {
+  if (!shipmentId || !order) return null;
+
+  const { desiredTag, staleCandidates } = await resolveDivisionTagInfo(order);
+  if (!desiredTag) return null;
+
+  const existingTagNames = (Array.isArray(existingShipmentTags)
+    ? existingShipmentTags
+    : []
+  )
+    .map((t) => (typeof t === "string" ? t : t?.name))
+    .filter(Boolean);
+
+  // If the shipment currently carries an outdated fallback tag (e.g., divisionCode before tagName was added), remove it
+  for (const staleTag of staleCandidates) {
+    const hasStaleTag = existingTagNames.some(
+      (name) => name.toLowerCase() === staleTag.toLowerCase(),
+    );
+    if (hasStaleTag) {
+      try {
+        await removeTagFromShipment(shipmentId, staleTag);
+      } catch (removeErr) {
+        console.warn(
+          `[ShipStation Warning]: Failed to remove stale tag '${staleTag}' from shipment ${shipmentId}:`,
+          removeErr.message,
+        );
+      }
+    }
+  }
+
+  // Attach the current division tag (ShipStation v2 auto-creates the tag if it doesn't exist)
+  const alreadyHasDesiredTag = existingTagNames.some(
+    (name) => name.toLowerCase() === desiredTag.toLowerCase(),
+  );
+
+  if (!alreadyHasDesiredTag) {
+    try {
+      await addTagToShipment(shipmentId, desiredTag);
+    } catch (tagError) {
+      console.warn(
+        `[ShipStation Warning]: Failed to assign tag '${desiredTag}' to shipment ${shipmentId}:`,
+        tagError.message,
+      );
+      return null;
+    }
+  }
+
+  return desiredTag;
+};
+
 // --- HELPER: Build Writable ShipStation v2 Shipment Body ---
+// Note: `tags` is intentionally excluded because ShipStation API v2 treats `tags` as read-only
+// on PUT /v2/shipments/{shipment_id} and manages tags via /v2/shipments/{shipment_id}/tags/{tag_name}.
 const buildShipStationShipmentBody = ({
   order,
   displayId,
@@ -316,7 +413,7 @@ export const syncOrderCancellationFromShipStation = async (
 };
 
 // =====================================================================
-// CENTRALIZED CORE LOGIC FOR CREATING / REACTIVATING SHIPMENTS
+// CENTRALIZED CORE LOGIC FOR CREATING / UPDATING / REACTIVATING SHIPMENTS
 // =====================================================================
 
 export const executeShipmentCreation = async (
@@ -359,18 +456,19 @@ export const executeShipmentCreation = async (
     frontendPackages,
   });
 
-  // Check live status if an existing ShipStation shipment ID is linked to this order
+  // Check live status & existing tags if a ShipStation shipment ID is already linked to this order
   const existingShipmentId = order.shipstationDetails?.orderId || null;
+  let existingLiveShipment = null;
   let existingLiveStatus = String(
     order.shipstationDetails?.orderStatus || "",
   ).toLowerCase();
 
   if (existingShipmentId) {
     try {
-      const liveShipment = await getShipmentById(existingShipmentId);
+      existingLiveShipment = await getShipmentById(existingShipmentId);
       existingLiveStatus = String(
-        liveShipment?.shipment_status ||
-          liveShipment?.shipmentStatus ||
+        existingLiveShipment?.shipment_status ||
+          existingLiveShipment?.shipmentStatus ||
           existingLiveStatus,
       ).toLowerCase();
     } catch (lookupErr) {
@@ -382,15 +480,28 @@ export const executeShipmentCreation = async (
   }
 
   const isRecreatingCancelled = existingLiveStatus === "cancelled";
+  const isUpdatingPending =
+    Boolean(existingShipmentId) && existingLiveStatus === "pending";
 
   let processedShipment = null;
   let wasUpdatedInPlace = false;
   let finalExternalShipmentId = displayId;
 
-  // If the existing shipment is cancelled on ShipStation while COBRA is Picked:
+  // Case A: Updating an existing active pending shipment in place
+  if (isUpdatingPending) {
+    const updated = await updateShipment(existingShipmentId, baseShipmentBody);
+    if (updated && (updated.shipment_id || updated.shipmentId)) {
+      processedShipment = updated;
+      wasUpdatedInPlace = true;
+      finalExternalShipmentId =
+        updated.external_shipment_id || displayId;
+    }
+  }
+
+  // Case B: Existing shipment is cancelled on ShipStation while COBRA is Picked:
   // 1. Try restoring and updating the existing shipment in place.
   // 2. If ShipStation keeps it cancelled or rejects the update, fall back to creating a fresh pending shipment.
-  if (existingShipmentId && isRecreatingCancelled) {
+  if (!processedShipment && existingShipmentId && isRecreatingCancelled) {
     try {
       try {
         await restoreShipment(existingShipmentId);
@@ -419,7 +530,7 @@ export const executeShipmentCreation = async (
     }
   }
 
-  // Standard creation OR fallback creation if ShipStation refuses to un-cancel in place
+  // Case C: Standard creation OR fallback creation if ShipStation refuses to un-cancel in place
   if (!processedShipment) {
     // Strip any previous -Rxxxx suffix so repeated recreations never chain suffixes
     const baseOrderNumber = displayId.replace(/-R\d+$/, "");
@@ -460,26 +571,23 @@ export const executeShipmentCreation = async (
     throw new Error("ShipStation failed to return a valid shipment ID.");
   }
 
+  const resolvedShipmentId =
+    processedShipment.shipment_id || processedShipment.shipmentId;
   const resolvedExternalId =
     processedShipment.external_shipment_id || finalExternalShipmentId;
 
   // ==========================================
-  // SHIPSTATION INTEGRATION: Assign Division Tag
+  // SHIPSTATION INTEGRATION: Sync Division Tag (Create & Update)
   // ==========================================
-  const divisionCode =
-    order.division?.divisionCode || order.division?.divisionName;
-  if (divisionCode) {
-    try {
-      const shipmentIdForTag =
-        processedShipment.shipment_id || processedShipment.shipmentId;
-      await addTagToShipment(shipmentIdForTag, divisionCode);
-    } catch (tagError) {
-      console.warn(
-        `[ShipStation Warning]: Failed to assign tag '${divisionCode}' to shipment.`,
-        tagError.message,
-      );
-    }
-  }
+  const existingTags = wasUpdatedInPlace
+    ? processedShipment.tags || existingLiveShipment?.tags || []
+    : processedShipment.tags || [];
+
+  const appliedDivisionTag = await syncShipmentDivisionTag(
+    resolvedShipmentId,
+    order,
+    existingTags,
+  );
 
   // Sync COBRA orderNumber with the newly recreated ShipStation Order #
   const previousOrderNumber = order.orderNumber;
@@ -525,12 +633,9 @@ export const executeShipmentCreation = async (
   }
 
   order.shipstationDetails = {
-    orderId: processedShipment.shipment_id || processedShipment.shipmentId,
+    orderId: resolvedShipmentId,
     labelId: null,
-    orderKey:
-      resolvedExternalId ||
-      processedShipment.shipmentId ||
-      "",
+    orderKey: resolvedExternalId || processedShipment.shipmentId || "",
     orderStatus:
       processedShipment.shipment_status ||
       processedShipment.shipmentStatus ||
@@ -545,11 +650,14 @@ export const executeShipmentCreation = async (
   await order.save();
 
   // Create or update the Shipment Tracker model
-  const historyNote = wasUpdatedInPlace
-    ? "Existing cancelled ShipStation shipment restored and updated to pending."
-    : isRecreatingCancelled
-      ? `Previous ShipStation shipment (${previousOrderNumber}) was cancelled; recreated as ${order.orderNumber} (pending).`
-      : "Pushed to fulfillment dashboard.";
+  const tagNoteSuffix = appliedDivisionTag ? ` [Tag: ${appliedDivisionTag}]` : "";
+  const historyNote = isUpdatingPending
+    ? `Updated existing pending ShipStation shipment.${tagNoteSuffix}`
+    : wasUpdatedInPlace
+      ? `Existing cancelled ShipStation shipment restored and updated to pending.${tagNoteSuffix}`
+      : isRecreatingCancelled
+        ? `Previous ShipStation shipment (${previousOrderNumber}) was cancelled; recreated as ${order.orderNumber} (pending).${tagNoteSuffix}`
+        : `Pushed to fulfillment dashboard.${tagNoteSuffix}`;
 
   let shipmentTracker = await Shipment.findOne({ order: order._id });
   if (!shipmentTracker) {
@@ -577,7 +685,12 @@ export const executeShipmentCreation = async (
   }
   await shipmentTracker.save();
 
-  return { shipment: processedShipment, order, wasUpdatedInPlace };
+  return {
+    shipment: processedShipment,
+    order,
+    wasUpdatedInPlace,
+    appliedDivisionTag,
+  };
 };
 
 // =====================================================================
@@ -1010,6 +1123,9 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
       0,
     );
   }
+
+  // Ensure the division tag is applied on ShipStation before purchasing the label
+  await syncShipmentDivisionTag(shipmentId, order);
 
   // 2. SHIPSTATION LABEL PAYLOAD
   const labelPayload = {
@@ -1496,6 +1612,33 @@ export const fetchShipmentById = catchAsync(async (req, res, next) => {
         shipment,
         syncedCancellation,
         ...(syncedOrder ? { order: syncedOrder } : {}),
+      },
+    });
+  } catch (error) {
+    return next(new AppError(`ShipStation Error: ${error.message}`, 502));
+  }
+});
+
+export const THOMAS_DAMBO_WOO_STORE_ID = process.env.THOMAS_DAMBO_WOO_STORE_ID;
+
+export const fetchShipmentsByStore = catchAsync(async (req, res, next) => {
+  const storeId =
+    req.params.storeId || req.query.storeId || THOMAS_DAMBO_WOO_STORE_ID;
+
+  if (!storeId) {
+    return next(new AppError("Store ID is required.", 400));
+  }
+
+  try {
+    const result = await getShipmentsByStoreId(storeId, req.query);
+
+    res.status(200).json({
+      status: "success",
+      results: result.shipments.length,
+      data: {
+        storeId: result.storeId,
+        pagesFetched: result.pagesFetched,
+        shipments: result.shipments,
       },
     });
   } catch (error) {

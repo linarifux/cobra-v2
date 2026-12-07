@@ -156,6 +156,117 @@ export const getShipmentById = async (shipmentId) => {
   }
 };
 
+export const getShipments = async (params = {}) => {
+  try {
+    const response = await shipStationAPI.get('/shipments', { params });
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'getShipments');
+  }
+};
+
+export const getShipmentsByStoreId = async (storeId, params = {}) => {
+  const normalizedTarget = String(storeId).trim().replace(/^se-/i, '');
+  const seStoreId = `se-${normalizedTarget}`;
+  const {
+    fetchAll = true,
+    page: requestedPage,
+    page_size,
+    store_id,
+    storeId: _ignoredStoreId,
+    ...restParams
+  } = params;
+
+  const pageSize = Math.min(Number(page_size) || 500, 500);
+  const shouldFetchAll =
+    fetchAll !== false && fetchAll !== 'false' && !requestedPage;
+
+  const normalizeId = (val) =>
+    String(val ?? '')
+      .trim()
+      .replace(/^se-/i, '');
+
+  const extractStoreId = (shipment) =>
+    shipment?.store_id ??
+    shipment?.storeId ??
+    shipment?.advanced_options?.store_id;
+
+  const fetchPages = async (storeParamValue) => {
+    const collected = [];
+    let currentPage = Number(requestedPage) || 1;
+    let totalPages = 1;
+    let totalFromApi = 0;
+    const MAX_PAGES = 50;
+
+    while (currentPage <= totalPages && currentPage <= MAX_PAGES) {
+      const queryParams = {
+        sort_by: 'created_at',
+        sort_dir: 'desc',
+        ...restParams,
+        page: currentPage,
+        page_size: pageSize,
+        ...(storeParamValue ? { store_id: storeParamValue } : {}),
+      };
+
+      const response = await shipStationAPI.get('/shipments', {
+        params: queryParams,
+      });
+      const data = response.data || {};
+      const batch = Array.isArray(data.shipments) ? data.shipments : [];
+
+      collected.push(...batch);
+      totalPages = Number(data.pages) || 1;
+      totalFromApi = Number(data.total) || collected.length;
+
+      if (!shouldFetchAll || batch.length === 0) break;
+      currentPage += 1;
+    }
+
+    return { collected, totalPages, totalFromApi };
+  };
+
+  try {
+    let result;
+    let filteredServerSide = true;
+
+    // ShipStation API v2 expects `se-<id>` for store_id on /v2/shipments
+    try {
+      result = await fetchPages(seStoreId);
+    } catch (firstErr) {
+      if (firstErr?.response?.status === 400) {
+        console.warn(
+          `[ShipStation] /shipments rejected store_id=${seStoreId}; scanning without store_id filter for ${normalizedTarget}.`,
+        );
+        filteredServerSide = false;
+        result = await fetchPages(null);
+      } else {
+        throw firstErr;
+      }
+    }
+
+    const hasStoreField = result.collected.some(
+      (s) => extractStoreId(s) !== undefined && extractStoreId(s) !== null,
+    );
+
+    const shipments =
+      hasStoreField || !filteredServerSide
+        ? result.collected.filter(
+            (s) => normalizeId(extractStoreId(s)) === normalizedTarget,
+          )
+        : result.collected;
+
+    return {
+      storeId: normalizedTarget,
+      shipments,
+      total: shipments.length,
+      pagesFetched: shouldFetchAll ? result.totalPages : 1,
+      totalScanned: result.totalFromApi,
+    };
+  } catch (error) {
+    handleApiError(error, 'getShipmentsByStoreId');
+  }
+};
+
 export const updateShipment = async (shipmentId, shipmentPayload) => {
   try {
     const response = await shipStationAPI.put(
@@ -241,9 +352,35 @@ export const connectUpsCarrier = async (payload) => {
   }
 };
 
-export const createTag = async (tagPayload) => {
+// ==========================================
+// V2 TAG MANAGEMENT
+// ==========================================
+
+export const getTags = async () => {
   try {
-    const response = await shipStationAPI.post('/tags', tagPayload);
+    const response = await shipStationAPI.get('/tags');
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'getTags');
+  }
+};
+
+// ShipStation API v2 uses POST /v2/tags/{tag_name} (accepts string or { name })
+export const createTag = async (tagInput) => {
+  try {
+    const tagName =
+      typeof tagInput === 'string'
+        ? tagInput.trim()
+        : String(tagInput?.name || '').trim();
+
+    if (!tagName) {
+      throw new Error('Tag name is required.');
+    }
+
+    const response = await shipStationAPI.post(
+      `/tags/${encodeURIComponent(tagName)}`,
+      {},
+    );
     return response.data;
   } catch (error) {
     handleApiError(error, 'createTag');
@@ -252,12 +389,133 @@ export const createTag = async (tagPayload) => {
 
 export const addTagToShipment = async (shipmentId, tagName) => {
   try {
+    const cleanedTag = String(tagName || '').trim();
+    if (!cleanedTag) {
+      throw new Error('Tag name is required.');
+    }
+
     const response = await shipStationAPI.post(
-      `/shipments/${encodeURIComponent(shipmentId)}/tags/${encodeURIComponent(tagName)}`,
+      `/shipments/${encodeURIComponent(shipmentId)}/tags/${encodeURIComponent(cleanedTag)}`,
       {},
     );
     return response.data;
   } catch (error) {
     handleApiError(error, 'addTagToShipment');
   }
+};
+
+export const removeTagFromShipment = async (shipmentId, tagName) => {
+  try {
+    const cleanedTag = String(tagName || '').trim();
+    if (!cleanedTag) return;
+
+    const response = await shipStationAPI.delete(
+      `/shipments/${encodeURIComponent(shipmentId)}/tags/${encodeURIComponent(cleanedTag)}`,
+    );
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'removeTagFromShipment');
+  }
+};
+
+// ==========================================
+// V2 WEBHOOK MANAGEMENT & RESOURCE FETCHING
+// ==========================================
+
+export const listWebhooks = async () => {
+  try {
+    const response = await shipStationAPI.get('/environment/webhooks');
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'listWebhooks');
+  }
+};
+
+export const createWebhook = async (webhookPayload) => {
+  try {
+    const response = await shipStationAPI.post(
+      '/environment/webhooks',
+      webhookPayload,
+    );
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'createWebhook');
+  }
+};
+
+export const deleteWebhook = async (webhookId) => {
+  try {
+    const response = await shipStationAPI.delete(
+      `/environment/webhooks/${encodeURIComponent(webhookId)}`,
+    );
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'deleteWebhook');
+  }
+};
+
+// Fetches all shipments from a ShipStation v2 webhook `resource_url` (handles multi-page batches)
+export const fetchWebhookShipments = async (resourceUrl) => {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(resourceUrl);
+  } catch {
+    throw new Error('Invalid webhook resource_url.');
+  }
+
+  // SSRF guard: strictly allow ShipStation HTTPS hosts
+  const allowedHost =
+    parsedUrl.protocol === 'https:' &&
+    (parsedUrl.hostname === 'api.shipstation.com' ||
+      parsedUrl.hostname.endsWith('.shipstation.com'));
+
+  if (!allowedHost) {
+    throw new Error(`Disallowed webhook resource host: ${parsedUrl.hostname}`);
+  }
+
+  const shipments = [];
+  let nextUrl = parsedUrl.toString();
+  let pageGuard = 0;
+  const MAX_PAGES = 20;
+
+  while (nextUrl && pageGuard < MAX_PAGES) {
+    pageGuard += 1;
+    const response = await axios.get(nextUrl, {
+      headers: {
+        'api-key': apiKey,
+        'Content-Type': 'application/json',
+      },
+      timeout: 30000,
+    });
+
+    const data = response.data || {};
+
+    if (Array.isArray(data.shipments)) {
+      shipments.push(...data.shipments);
+
+      const currentPage = Number(data.page) || pageGuard;
+      const totalPages = Number(data.pages) || 1;
+      const nextHref = data.links?.next?.href;
+
+      if (nextHref) {
+        nextUrl = nextHref.startsWith('http')
+          ? nextHref
+          : `${parsedUrl.origin}${nextHref}`;
+      } else if (currentPage < totalPages) {
+        const nextParsed = new URL(nextUrl);
+        nextParsed.searchParams.set('page', String(currentPage + 1));
+        nextUrl = nextParsed.toString();
+      } else {
+        nextUrl = null;
+      }
+    } else if (data.shipment_id || data.shipmentId) {
+      // Single shipment object response
+      shipments.push(data);
+      nextUrl = null;
+    } else {
+      nextUrl = null;
+    }
+  }
+
+  return shipments;
 };
