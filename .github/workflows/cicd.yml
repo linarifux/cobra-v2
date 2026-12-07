@@ -27,7 +27,7 @@ jobs:
           push: true
           tags: ${{ secrets.DOCKER_USERNAME }}/cobra-backend:latest
 
-  deploy: 
+  deploy:
     needs: build
     runs-on: self-hosted
     steps:
@@ -53,6 +53,10 @@ jobs:
           SHIPSTATION_API_KEY=$SHIPSTATION_API_KEY
           SHIPSTATION_API_URL=https://api.shipstation.com/v2
           SHIPSTATION_ORIGIN_ZIP=08036
+          SHIPSTATION_WEBHOOK_SECRET=$SHIPSTATION_WEBHOOK_SECRET
+          THOMAS_DAMBO_CUSTOMER_ID=$THOMAS_DAMBO_CUSTOMER_ID
+          THOMAS_DAMBO_DIVISION_ID=$THOMAS_DAMBO_DIVISION_ID
+          THOMAS_DAMBO_WOO_STORE_ID=$THOMAS_DAMBO_WOO_STORE_ID
           SMTP_HOST=$SMTP_HOST
           SMTP_PORT=$SMTP_PORT
           SMTP_USER=$SMTP_USER
@@ -72,6 +76,10 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           SHIPSTATION_API_KEY: ${{ secrets.SHIPSTATION_API_KEY }}
+          SHIPSTATION_WEBHOOK_SECRET: ${{ secrets.SHIPSTATION_WEBHOOK_SECRET }}
+          THOMAS_DAMBO_CUSTOMER_ID: ${{ secrets.THOMAS_DAMBO_CUSTOMER_ID }}
+          THOMAS_DAMBO_DIVISION_ID: ${{ secrets.THOMAS_DAMBO_DIVISION_ID }}
+          THOMAS_DAMBO_WOO_STORE_ID: ${{ secrets.THOMAS_DAMBO_WOO_STORE_ID }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
