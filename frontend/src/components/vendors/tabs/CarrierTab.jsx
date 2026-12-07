@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import {
   Truck,
@@ -19,6 +20,7 @@ import {
   Hash,
   ShieldCheck,
   AlertCircle,
+  ArrowUpDown,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -54,6 +56,15 @@ const getPlatformBranding = (code) => {
   return { color: '#059669', bg: '#ecfdf5', border: '#a7f3d0' }; // Emerald default
 };
 
+const extractErrorMessage = (err, fallback = 'Failed to save carrier configuration.') => {
+  if (typeof err === 'string' && err.trim()) return err;
+  return (
+    err?.response?.data?.message ||
+    err?.message ||
+    fallback
+  );
+};
+
 export default function CarrierTab({ division }) {
   const dispatch = useDispatch();
 
@@ -85,13 +96,24 @@ export default function CarrierTab({ division }) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [serviceSearch, setServiceSearch] = useState('');
 
-  // --- Form State ---
+  // --- Form State (Strictly mirrors models/Carrier.js) ---
   const [formData, setFormData] = useState({
     _id: null,
     accountName: '',
+    orderOfServices: 0,
     isActive: true,
     enabledServices: [],
   });
+
+  // Lock background scroll while slide-over panel is open
+  useEffect(() => {
+    if (!panelMode) return undefined;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [panelMode]);
 
   // 1. Fetch Local Redux Configs explicitly tied to the current division context
   useEffect(() => {
@@ -125,9 +147,18 @@ export default function CarrierTab({ division }) {
     );
   }, [allCarriers, division?._id]);
 
-  // ONLY active carriers for this Division (rendered on the main tab)
+  // ONLY active carriers for this Division, sorted by model's orderOfServices then carrierType
   const activeDivisionCarriers = useMemo(() => {
-    return divisionCarriers.filter((c) => c.isActive === true);
+    return divisionCarriers
+      .filter((c) => c.isActive === true)
+      .sort((a, b) => {
+        const orderDiff =
+          (Number(a.orderOfServices) || 0) - (Number(b.orderOfServices) || 0);
+        if (orderDiff !== 0) return orderDiff;
+        return String(a.carrierType || '').localeCompare(
+          String(b.carrierType || ''),
+        );
+      });
   }, [divisionCarriers]);
 
   // All local freight provider configs belonging to this Division
@@ -142,13 +173,22 @@ export default function CarrierTab({ division }) {
     return divisionFreightProviders.filter((c) => c.isActive === true);
   }, [divisionFreightProviders]);
 
-  // Match a DB carrier doc for a given ShipStation platform (by shipStationId first, then legacy carrierType)
-  const findDivisionCarrierForPlatform = (platform) =>
-    divisionCarriers.find(
-      (c) =>
-        (c.shipStationId && String(c.shipStationId) === String(platform.id)) ||
-        (!c.shipStationId && c.carrierType === platform.code),
+  // Match a DB carrier doc for a given ShipStation platform.
+  // Respects the model's unique { division, carrierType } index by matching shipStationId first, then carrierType.
+  const findDivisionCarrierForPlatform = (platform) => {
+    if (!platform) return null;
+    return (
+      divisionCarriers.find(
+        (c) => c.shipStationId && String(c.shipStationId) === String(platform.id),
+      ) ||
+      divisionCarriers.find(
+        (c) =>
+          String(c.carrierType || '').toLowerCase() ===
+          String(platform.code || '').toLowerCase(),
+      ) ||
+      null
     );
+  };
 
   // Match a live ShipStation platform for a given DB carrier doc
   const findPlatformForDivisionCarrier = (config) =>
@@ -156,18 +196,33 @@ export default function CarrierTab({ division }) {
       (p) =>
         (config.shipStationId &&
           String(p.id) === String(config.shipStationId)) ||
-        p.code === config.carrierType,
+        String(p.code || '').toLowerCase() ===
+          String(config.carrierType || '').toLowerCase(),
     );
 
-  // Available ShipStation parcel carriers not currently active on this division
+  // Available ShipStation parcel carriers not currently active as the exact same ShipStation account on this division
   const availableParcelCarriers = useMemo(() => {
     const query = catalogSearch.trim().toLowerCase();
     return ssCarriers
       .map((platform) => {
         const existingDoc = findDivisionCarrierForPlatform(platform);
-        return { platform, existingDoc };
+        const isExactActiveMatch =
+          Boolean(existingDoc) &&
+          existingDoc.isActive === true &&
+          String(existingDoc.shipStationId || '') === String(platform.id || '');
+        const replacesActiveSameType =
+          Boolean(existingDoc) &&
+          existingDoc.isActive === true &&
+          String(existingDoc.shipStationId || '') !== String(platform.id || '');
+
+        return {
+          platform,
+          existingDoc,
+          isExactActiveMatch,
+          replacesActiveSameType,
+        };
       })
-      .filter(({ existingDoc }) => !existingDoc || existingDoc.isActive !== true)
+      .filter(({ isExactActiveMatch }) => !isExactActiveMatch)
       .filter(({ platform }) => {
         if (!query) return true;
         return (
@@ -228,36 +283,43 @@ export default function CarrierTab({ division }) {
     const ssServices = platform.services || [];
     const savedServices = resolvedDoc?.enabledServices || [];
 
-    // Reconcile live ShipStation services with saved DB service toggles
+    // Reconcile live ShipStation services with saved DB service toggles (strictly matching carrierServiceSchema)
     const reconciledServices =
       ssServices.length > 0
-        ? ssServices.map((ssSvc) => {
-            const saved = savedServices.find(
-              (s) => s.serviceCode === ssSvc.code,
-            );
-            return saved
-              ? {
-                  serviceCode: ssSvc.code,
-                  serviceName: saved.serviceName || ssSvc.name,
-                  isActive: Boolean(saved.isActive),
-                }
-              : {
-                  serviceCode: ssSvc.code,
-                  serviceName: ssSvc.name,
-                  isActive: false,
-                };
-          })
-        : savedServices.map((s) => ({
-            serviceCode: s.serviceCode,
-            serviceName: s.serviceName || s.serviceCode,
-            isActive: Boolean(s.isActive),
-          }));
+        ? ssServices
+            .filter((ssSvc) => Boolean(String(ssSvc?.code || '').trim()))
+            .map((ssSvc) => {
+              const code = String(ssSvc.code).trim();
+              const saved = savedServices.find((s) => s.serviceCode === code);
+              return {
+                serviceCode: code,
+                serviceName: String(saved?.serviceName || ssSvc.name || code).trim(),
+                isActive: Boolean(saved?.isActive),
+              };
+            })
+        : savedServices
+            .filter((s) => Boolean(String(s?.serviceCode || '').trim()))
+            .map((s) => ({
+              serviceCode: String(s.serviceCode).trim(),
+              serviceName: String(s.serviceName || s.serviceCode).trim(),
+              isActive: Boolean(s.isActive),
+            }));
+
+    const isSwitchingAccount =
+      Boolean(resolvedDoc) &&
+      String(resolvedDoc.shipStationId || '') !== String(platform.id || '');
 
     setFormData({
       _id: resolvedDoc?._id || null,
       accountName:
-        resolvedDoc?.accountName ||
-        `${division?.divisionName || 'Division'} - ${platform.name}`,
+        !isSwitchingAccount && resolvedDoc?.accountName
+          ? resolvedDoc.accountName
+          : `${division?.divisionName || 'Division'} - ${platform.name}`,
+      orderOfServices:
+        resolvedDoc?.orderOfServices !== undefined &&
+        resolvedDoc?.orderOfServices !== null
+          ? Number(resolvedDoc.orderOfServices)
+          : 0,
       // Default to active when adding/re-enabling from the Add Carrier catalog
       isActive: fromCatalog ? true : resolvedDoc?.isActive !== false,
       enabledServices: reconciledServices,
@@ -315,48 +377,80 @@ export default function CarrierTab({ division }) {
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (!division?._id) {
+      return toast.error('Missing division context.');
+    }
     if (!formData.accountName.trim()) {
       return toast.warning('Missing Data', {
         description: 'Account Display Name is required.',
       });
     }
 
+    const shipStationId = String(selectedPlatform?.id || '').trim();
+    const carrierType = String(selectedPlatform?.code || '').trim();
+
+    if (!shipStationId || !carrierType) {
+      return toast.error('Selected ShipStation carrier is missing required ID or carrier code.');
+    }
+
     setIsSubmitting(true);
 
+    // Strictly conforms to models/Carrier.js
     const payload = {
       division: division._id,
-      carrierType: selectedPlatform.code,
-      shipStationId: selectedPlatform.id,
+      shipStationId,
+      carrierType,
       accountName: formData.accountName.trim(),
-      accountNumber: selectedPlatform.accountNumber || '',
-      isActive: formData.isActive,
-      enabledServices: formData.enabledServices,
+      accountNumber: String(selectedPlatform?.accountNumber || '').trim(),
+      orderOfServices: Number.isFinite(Number(formData.orderOfServices))
+        ? Number(formData.orderOfServices)
+        : 0,
+      isActive: Boolean(formData.isActive),
+      enabledServices: (formData.enabledServices || [])
+        .filter((s) => Boolean(String(s?.serviceCode || '').trim()))
+        .map((s) => ({
+          serviceCode: String(s.serviceCode).trim(),
+          serviceName: String(s.serviceName || s.serviceCode).trim(),
+          isActive: Boolean(s.isActive),
+        })),
+    };
+
+    const saveCarrierAction = async () => {
+      if (formData._id) {
+        try {
+          return await dispatch(
+            updateCarrierConfig({ id: formData._id, updatedData: payload }),
+          ).unwrap();
+        } catch (updateErr) {
+          const msg = extractErrorMessage(updateErr, '').toLowerCase();
+          // Recover automatically if Redux held a stale/deleted carrier _id
+          if (msg.includes('no carrier found') || msg.includes('404')) {
+            return await dispatch(addCarrier(payload)).unwrap();
+          }
+          throw updateErr;
+        }
+      }
+      return await dispatch(addCarrier(payload)).unwrap();
     };
 
     try {
-      let actionPromise;
-      if (formData._id) {
-        actionPromise = dispatch(
-          updateCarrierConfig({ id: formData._id, updatedData: payload }),
-        ).unwrap();
-      } else {
-        actionPromise = dispatch(addCarrier(payload)).unwrap();
-      }
+      const actionPromise = saveCarrierAction();
 
       toast.promise(actionPromise, {
         loading: 'Saving carrier configuration...',
         success: formData.isActive
           ? `${selectedPlatform.name} integration saved!`
           : `${selectedPlatform.name} disabled for ${division?.divisionName}.`,
-        error: 'Failed to save carrier configuration.',
+        error: (err) => extractErrorMessage(err),
       });
 
       await actionPromise;
       dispatch(fetchCarriers(division._id));
       setPanelMode(null);
       setSelectedPlatform(null);
+      setOpenedFromCatalog(false);
     } catch (error) {
-      console.error(error);
+      console.error('Carrier save error:', error);
     } finally {
       setIsSubmitting(false);
     }
@@ -436,6 +530,652 @@ export default function CarrierTab({ division }) {
       (s.serviceCode || '')
         .toLowerCase()
         .includes(serviceSearch.toLowerCase()),
+  );
+
+  const slideOverDrawer = (
+    <AnimatePresence>
+      {panelMode && (
+        <div className="fixed inset-0 z-[9999] flex justify-end overflow-hidden">
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="absolute inset-0 bg-slate-950/50 backdrop-blur-sm"
+            onClick={closePanel}
+          />
+
+          <motion.div
+            initial={{ x: '100%' }}
+            animate={{ x: 0 }}
+            exit={{ x: '100%' }}
+            transition={{ type: 'spring', damping: 28, stiffness: 240 }}
+            className="relative w-full sm:max-w-[540px] h-full bg-white sm:rounded-l-3xl shadow-2xl flex flex-col border-l border-slate-200 overflow-hidden"
+          >
+            {/* --- MODE 1: ADD CARRIER CATALOG --- */}
+            {panelMode === 'catalog' && (
+              <>
+                <div className="p-5 sm:p-6 border-b border-slate-100 bg-white shrink-0">
+                  <div className="flex justify-between items-start gap-3">
+                    <div className="min-w-0">
+                      <h3 className="text-lg font-black text-slate-900 tracking-tight leading-tight">
+                        Add Carrier to Division
+                      </h3>
+                      <p className="text-xs text-slate-500 font-medium mt-1 truncate">
+                        Choose a ShipStation account for{' '}
+                        <span className="font-bold text-slate-700">
+                          {division?.divisionName}
+                        </span>
+                      </p>
+                    </div>
+                    <button
+                      onClick={closePanel}
+                      disabled={isSubmitting}
+                      className="text-slate-400 hover:text-slate-700 transition-colors p-2 rounded-xl hover:bg-slate-100 shrink-0"
+                      aria-label="Close panel"
+                    >
+                      <X size={20} />
+                    </button>
+                  </div>
+
+                  {/* Search Bar */}
+                  <div className="relative mt-4">
+                    <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input
+                      type="text"
+                      placeholder="Search by carrier name, code, or account #..."
+                      value={catalogSearch}
+                      onChange={(e) => setCatalogSearch(e.target.value)}
+                      className="w-full pl-10 pr-9 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 placeholder:text-slate-400 focus:bg-white focus:ring-2 focus:ring-brand-gold/40 focus:border-brand-gold outline-none transition-all"
+                    />
+                    {catalogSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setCatalogSearch('')}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 rounded-lg"
+                        aria-label="Clear search"
+                      >
+                        <X size={14} />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Segmented Catalog Tabs */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl mt-4">
+                    <button
+                      type="button"
+                      onClick={() => setCatalogTab('parcel')}
+                      className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all ${
+                        catalogTab === 'parcel'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      Parcel ({availableParcelCarriers.length})
+                    </button>
+                    {liveFreightProviders.length > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setCatalogTab('freight')}
+                        className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all ${
+                          catalogTab === 'freight'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-500 hover:text-slate-700'
+                        }`}
+                      >
+                        Freight / LTL ({availableFreightProviders.length})
+                      </button>
+                    ) : (
+                      <div className="py-2 px-3 rounded-lg text-[11px] font-black uppercase tracking-wider text-slate-400 text-center opacity-60 cursor-not-allowed">
+                        Freight (0)
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto custom-scrollbar p-4 sm:p-6 bg-slate-50/50 space-y-3">
+                  {catalogTab === 'parcel' ? (
+                    availableParcelCarriers.length === 0 ? (
+                      <div className="bg-white border border-slate-200/80 rounded-2xl text-center py-12 px-6 text-slate-400">
+                        <Truck
+                          size={32}
+                          className="mx-auto mb-3 opacity-50"
+                        />
+                        <p className="text-sm font-black text-slate-700">
+                          {ssCarriers.length === 0
+                            ? 'No ShipStation carriers found'
+                            : catalogSearch
+                              ? 'No matching carriers found'
+                              : 'All ShipStation carriers are already active'}
+                        </p>
+                        <p className="text-xs font-medium mt-1 text-slate-500">
+                          {ssCarriers.length === 0
+                            ? 'Connect carrier accounts in ShipStation first.'
+                            : 'Try another search term or manage active carriers from the main tab.'}
+                        </p>
+                      </div>
+                    ) : (
+                      availableParcelCarriers.map(
+                        ({ platform, existingDoc, replacesActiveSameType }) => {
+                          const branding = getPlatformBranding(platform.code);
+                          const acctNum =
+                            platform.accountNumber || 'Primary Account';
+                          const serviceCount = (platform.services || []).length;
+
+                          return (
+                            <div
+                              key={platform.id}
+                              className="bg-white border border-slate-200/90 hover:border-brand-gold/70 hover:shadow-md rounded-2xl p-4 shadow-xs transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
+                            >
+                              <div className="flex items-center gap-3.5 min-w-0">
+                                <div
+                                  className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
+                                  style={{
+                                    backgroundColor: branding.bg,
+                                    color: branding.color,
+                                  }}
+                                >
+                                  <Truck size={20} />
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <p
+                                      className="text-sm font-black text-slate-900 truncate"
+                                      title={platform.name}
+                                    >
+                                      {platform.name}
+                                    </p>
+                                    {replacesActiveSameType ? (
+                                      <span className="text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 border border-sky-200">
+                                        Switch Account
+                                      </span>
+                                    ) : existingDoc ? (
+                                      <span className="text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200">
+                                        Previously Disabled
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-500 font-semibold">
+                                    <span className="font-mono text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded text-[10px]">
+                                      {acctNum}
+                                    </span>
+                                    <span>{serviceCount} Services</span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <button
+                                onClick={() =>
+                                  openConfigurePanel(
+                                    platform,
+                                    existingDoc,
+                                    true,
+                                  )
+                                }
+                                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-brand-gold text-[10px] font-black uppercase tracking-widest transition-all active:scale-95 shrink-0"
+                              >
+                                <Plus size={13} />{' '}
+                                {replacesActiveSameType
+                                  ? 'Switch'
+                                  : existingDoc
+                                    ? 'Re-Enable'
+                                    : 'Select'}
+                              </button>
+                            </div>
+                          );
+                        },
+                      )
+                    )
+                  ) : availableFreightProviders.length === 0 ? (
+                    <div className="bg-white border border-slate-200/80 rounded-2xl text-center py-12 px-6 text-slate-400">
+                      <PackageOpen
+                        size={32}
+                        className="mx-auto mb-3 opacity-50"
+                      />
+                      <p className="text-sm font-black text-slate-700">
+                        No available freight providers
+                      </p>
+                      <p className="text-xs font-medium mt-1 text-slate-500">
+                        All ShipStation freight accounts are already active for
+                        this division.
+                      </p>
+                    </div>
+                  ) : (
+                    availableFreightProviders.map(
+                      ({ provider, existingConfig }) => {
+                        const branding = getPlatformBranding(
+                          provider.freight_provider_code,
+                        );
+
+                        return (
+                          <div
+                            key={provider.freight_provider_account_id}
+                            className="bg-white border border-slate-200/90 hover:border-brand-gold/70 hover:shadow-md rounded-2xl p-4 shadow-xs transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
+                          >
+                            <div className="flex items-center gap-3.5 min-w-0">
+                              <div
+                                className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
+                                style={{
+                                  backgroundColor: branding.bg,
+                                  color: branding.color,
+                                }}
+                              >
+                                <Truck size={20} />
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-sm font-black text-slate-900 truncate">
+                                  {provider.nickname ||
+                                    provider.freight_provider_code}
+                                </p>
+                                <p className="text-[10px] font-mono font-bold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded inline-block mt-1 max-w-full truncate">
+                                  {provider.freight_provider_account_id}
+                                </p>
+                              </div>
+                            </div>
+
+                            <button
+                              onClick={() =>
+                                handleFreightToggle(
+                                  provider,
+                                  existingConfig,
+                                  true,
+                                )
+                              }
+                              disabled={isSubmitting}
+                              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-brand-gold text-[10px] font-black uppercase tracking-widest transition-all disabled:opacity-50 shrink-0"
+                            >
+                              {isSubmitting ? (
+                                <Loader2 size={13} className="animate-spin" />
+                              ) : (
+                                <Plus size={13} />
+                              )}{' '}
+                              Enable
+                            </button>
+                          </div>
+                        );
+                      },
+                    )
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* --- MODE 2: CONFIGURE CARRIER & SERVICES --- */}
+            {panelMode === 'configure' && selectedPlatform && (
+              <>
+                {/* Panel Header */}
+                <div className="p-5 sm:p-6 border-b border-slate-100 bg-white shrink-0">
+                  <div className="flex justify-between items-start gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      {openedFromCatalog && (
+                        <button
+                          onClick={() => setPanelMode('catalog')}
+                          disabled={isSubmitting}
+                          className="p-2 rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0"
+                          title="Back to Carrier Catalog"
+                        >
+                          <ChevronLeft size={18} />
+                        </button>
+                      )}
+                      <div
+                        className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
+                        style={{
+                          backgroundColor: getPlatformBranding(
+                            selectedPlatform.code,
+                          ).bg,
+                          color: getPlatformBranding(selectedPlatform.code)
+                            .color,
+                        }}
+                      >
+                        <Truck size={20} />
+                      </div>
+                      <div className="min-w-0">
+                        <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight leading-tight truncate">
+                          {selectedPlatform.name}
+                        </h3>
+                        <p className="text-[11px] text-slate-500 font-semibold mt-0.5 truncate">
+                          {division?.divisionName} ·{' '}
+                          <span className="font-mono text-slate-600">
+                            {selectedPlatform.accountNumber || 'Primary'}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      onClick={closePanel}
+                      disabled={isSubmitting}
+                      className="text-slate-400 hover:text-slate-700 transition-colors p-2 rounded-xl hover:bg-slate-100 shrink-0"
+                      aria-label="Close panel"
+                    >
+                      <X size={20} />
+                    </button>
+                  </div>
+
+                  {/* Segmented Panel Tabs */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl mt-4">
+                    <button
+                      type="button"
+                      onClick={() => setPanelTab('settings')}
+                      className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all ${
+                        panelTab === 'settings'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      Configuration
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPanelTab('services')}
+                      className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 ${
+                        panelTab === 'services'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      <span>Services</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-md text-[10px] ${
+                          panelTab === 'services'
+                            ? 'bg-brand-gold/20 text-slate-900'
+                            : 'bg-slate-200/80 text-slate-600'
+                        }`}
+                      >
+                        {enabledServicesCount}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Panel Body */}
+                <div className="flex-1 overflow-y-auto custom-scrollbar p-4 sm:p-6 bg-slate-50/50">
+                  {/* SETTINGS TAB */}
+                  {panelTab === 'settings' && (
+                    <div className="space-y-4 animate-in fade-in slide-in-from-right-4 duration-300">
+                      <div className="bg-emerald-50/90 border border-emerald-200 text-emerald-800 p-4 rounded-2xl text-xs font-semibold flex items-start gap-3">
+                        <ShieldCheck
+                          size={20}
+                          className="shrink-0 text-emerald-600 mt-0.5"
+                        />
+                        <div>
+                          <p className="font-black text-emerald-900">
+                            Managed via ShipStation
+                          </p>
+                          <p className="mt-0.5 leading-relaxed opacity-90">
+                            This account is securely linked through your central
+                            ShipStation credentials. No local API keys are
+                            required.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs space-y-5">
+                        <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-100">
+                          <div>
+                            <p className="text-sm font-black text-slate-900">
+                              Active for Division
+                            </p>
+                            <p className="text-[11px] text-slate-500 font-medium mt-0.5">
+                              {formData.isActive
+                                ? `Visible and available for ${division?.divisionName}`
+                                : `Hidden from active carriers for ${division?.divisionName}`}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFormData((p) => ({
+                                ...p,
+                                isActive: !p.isActive,
+                              }))
+                            }
+                            className="p-1 shrink-0"
+                            aria-label="Toggle carrier active status"
+                          >
+                            {formData.isActive ? (
+                              <ToggleRight
+                                size={36}
+                                className="text-emerald-500"
+                              />
+                            ) : (
+                              <ToggleLeft
+                                size={36}
+                                className="text-slate-300"
+                              />
+                            )}
+                          </button>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 block">
+                            Account Display Name
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={formData.accountName}
+                            onChange={(e) =>
+                              setFormData({
+                                ...formData,
+                                accountName: e.target.value,
+                              })
+                            }
+                            placeholder="e.g. Corporate - UPS"
+                            className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-brand-gold/40 focus:border-brand-gold outline-none transition-all"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 flex items-center gap-1.5">
+                            <ArrowUpDown size={11} className="text-brand-gold" />
+                            <span>Order of Services (Display Priority)</span>
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={formData.orderOfServices}
+                            onChange={(e) =>
+                              setFormData({
+                                ...formData,
+                                orderOfServices: e.target.value,
+                              })
+                            }
+                            placeholder="0"
+                            className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-brand-gold/40 focus:border-brand-gold outline-none transition-all"
+                          />
+                          <p className="text-[10px] text-slate-400 font-medium mt-1">
+                            Lower numbers appear first in carrier and service lists (default: 0).
+                          </p>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 block">
+                              ShipStation Account #
+                            </label>
+                            <div className="w-full px-3.5 py-2.5 bg-slate-100/80 border border-slate-200 rounded-xl text-xs font-bold font-mono text-slate-600 truncate">
+                              {selectedPlatform.accountNumber ||
+                                'Primary Account'}
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 block">
+                              Carrier Code
+                            </label>
+                            <div className="w-full px-3.5 py-2.5 bg-slate-100/80 border border-slate-200 rounded-xl text-xs font-bold font-mono text-slate-600 uppercase truncate">
+                              {selectedPlatform.code || 'N/A'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 block">
+                            ShipStation ID
+                          </label>
+                          <div className="w-full px-3.5 py-2.5 bg-slate-100/80 border border-slate-200 rounded-xl text-xs font-bold font-mono text-slate-600 truncate">
+                            {selectedPlatform.id || 'N/A'}
+                          </div>
+                        </div>
+
+                        {!formData.isActive && (
+                          <div className="bg-amber-50 border border-amber-200/80 text-amber-800 px-3.5 py-2.5 rounded-xl text-[11px] font-semibold flex items-center gap-2">
+                            <LinkIcon size={14} className="shrink-0" />
+                            <span>
+                              Saving while inactive removes this card from the
+                              active tab. You can re-enable it anytime from Add
+                              Carrier.
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* SERVICES TAB */}
+                  {panelTab === 'services' && (
+                    <div className="space-y-4 animate-in fade-in slide-in-from-right-4 duration-300">
+                      {/* Search + Bulk Actions */}
+                      <div className="space-y-2.5">
+                        <div className="relative">
+                          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                          <input
+                            type="text"
+                            placeholder="Filter services by name or code..."
+                            value={serviceSearch}
+                            onChange={(e) => setServiceSearch(e.target.value)}
+                            className="w-full pl-10 pr-9 py-2.5 bg-white border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 placeholder:text-slate-400 focus:ring-2 focus:ring-brand-gold/40 focus:border-brand-gold outline-none shadow-xs"
+                          />
+                          {serviceSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setServiceSearch('')}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 rounded-lg"
+                              aria-label="Clear service search"
+                            >
+                              <X size={14} />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 px-1">
+                          <span className="text-[11px] font-bold text-slate-500">
+                            <span className="text-slate-900 font-black">
+                              {enabledServicesCount}
+                            </span>{' '}
+                            of {formData.enabledServices.length} enabled
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleBulkServiceToggle(true)}
+                              className="px-3 py-1.5 bg-white border border-slate-200 hover:border-emerald-300 hover:text-emerald-700 hover:bg-emerald-50/50 rounded-lg text-[10px] font-black uppercase tracking-widest text-slate-600 transition-colors"
+                            >
+                              Enable All
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleBulkServiceToggle(false)}
+                              className="px-3 py-1.5 bg-white border border-slate-200 hover:border-slate-300 hover:bg-slate-100 rounded-lg text-[10px] font-black uppercase tracking-widest text-slate-500 transition-colors"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {formData.enabledServices.length === 0 ? (
+                        <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm font-bold text-slate-400">
+                          No services provided by this carrier.
+                        </div>
+                      ) : filteredConfigServices.length === 0 ? (
+                        <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-xs font-bold text-slate-400">
+                          No services match "{serviceSearch}".
+                        </div>
+                      ) : (
+                        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xs overflow-hidden divide-y divide-slate-100">
+                          {filteredConfigServices.map((service) => (
+                            <button
+                              key={service.serviceCode}
+                              type="button"
+                              onClick={() =>
+                                handleServiceToggle(service.serviceCode)
+                              }
+                              className={`w-full text-left flex items-center justify-between gap-3 p-3.5 sm:p-4 transition-colors ${
+                                service.isActive
+                                  ? 'bg-emerald-50/40 hover:bg-emerald-50/70'
+                                  : 'hover:bg-slate-50'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p
+                                  className={`text-sm font-bold truncate ${
+                                    service.isActive
+                                      ? 'text-slate-900'
+                                      : 'text-slate-700'
+                                  }`}
+                                  title={service.serviceName}
+                                >
+                                  {service.serviceName}
+                                </p>
+                                <p className="text-[10px] font-mono text-slate-400 tracking-wider mt-0.5 truncate">
+                                  {service.serviceCode}
+                                </p>
+                              </div>
+                              <span className="shrink-0">
+                                {service.isActive ? (
+                                  <ToggleRight
+                                    size={30}
+                                    className="text-emerald-500"
+                                  />
+                                ) : (
+                                  <ToggleLeft
+                                    size={30}
+                                    className="text-slate-300"
+                                  />
+                                )}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Panel Footer */}
+                <div className="p-4 sm:p-6 border-t border-slate-100 bg-white flex items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={closePanel}
+                    disabled={isSubmitting}
+                    className="px-4 py-3.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 font-black text-xs uppercase tracking-widest transition-colors disabled:opacity-60"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={handleSave}
+                    disabled={isSubmitting}
+                    className="flex-1 flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-brand-gold font-black py-3.5 px-4 rounded-xl transition-all shadow-md active:scale-95 disabled:opacity-70 text-xs uppercase tracking-widest"
+                  >
+                    {isSubmitting ? (
+                      <Loader2 size={16} className="animate-spin" />
+                    ) : (
+                      <>
+                        <Save size={16} />{' '}
+                        {openedFromCatalog
+                          ? 'Add & Save Carrier'
+                          : 'Save Configuration'}
+                      </>
+                    )}
+                  </button>
+                </div>
+              </>
+            )}
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
   );
 
   return (
@@ -619,6 +1359,14 @@ export default function CarrierTab({ division }) {
                             <span className="text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-md bg-slate-100 text-slate-500">
                               {String(config.carrierType || '').toUpperCase()}
                             </span>
+                            {Number(config.orderOfServices) > 0 && (
+                              <span
+                                className="text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200/70"
+                                title="Display Priority (Order of Services)"
+                              >
+                                #{config.orderOfServices}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -786,610 +1534,10 @@ export default function CarrierTab({ division }) {
         </div>
       )}
 
-      {/* Slide-Over Panel: 1) Add Carrier Catalog  OR  2) Configure Carrier & Services */}
-      <AnimatePresence>
-        {panelMode && (
-          <div className="fixed inset-0 z-50 flex justify-end overflow-hidden">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              className="absolute inset-0 bg-slate-950/50 backdrop-blur-sm"
-              onClick={closePanel}
-            />
-
-            <motion.div
-              initial={{ x: '100%' }}
-              animate={{ x: 0 }}
-              exit={{ x: '100%' }}
-              transition={{ type: 'spring', damping: 28, stiffness: 240 }}
-              className="relative w-full sm:max-w-[540px] h-full bg-white sm:rounded-l-3xl shadow-2xl flex flex-col border-l border-slate-200 overflow-hidden"
-            >
-              {/* --- MODE 1: ADD CARRIER CATALOG --- */}
-              {panelMode === 'catalog' && (
-                <>
-                  <div className="p-5 sm:p-6 border-b border-slate-100 bg-white shrink-0">
-                    <div className="flex justify-between items-start gap-3">
-                      <div className="min-w-0">
-                        <h3 className="text-lg font-black text-slate-900 tracking-tight leading-tight">
-                          Add Carrier to Division
-                        </h3>
-                        <p className="text-xs text-slate-500 font-medium mt-1 truncate">
-                          Choose a ShipStation account for{' '}
-                          <span className="font-bold text-slate-700">
-                            {division?.divisionName}
-                          </span>
-                        </p>
-                      </div>
-                      <button
-                        onClick={closePanel}
-                        disabled={isSubmitting}
-                        className="text-slate-400 hover:text-slate-700 transition-colors p-2 rounded-xl hover:bg-slate-100 shrink-0"
-                        aria-label="Close panel"
-                      >
-                        <X size={20} />
-                      </button>
-                    </div>
-
-                    {/* Search Bar */}
-                    <div className="relative mt-4">
-                      <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                      <input
-                        type="text"
-                        placeholder="Search by carrier name, code, or account #..."
-                        value={catalogSearch}
-                        onChange={(e) => setCatalogSearch(e.target.value)}
-                        className="w-full pl-10 pr-9 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 placeholder:text-slate-400 focus:bg-white focus:ring-2 focus:ring-brand-gold/40 focus:border-brand-gold outline-none transition-all"
-                      />
-                      {catalogSearch && (
-                        <button
-                          type="button"
-                          onClick={() => setCatalogSearch('')}
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 rounded-lg"
-                          aria-label="Clear search"
-                        >
-                          <X size={14} />
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Segmented Catalog Tabs */}
-                    <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl mt-4">
-                      <button
-                        type="button"
-                        onClick={() => setCatalogTab('parcel')}
-                        className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all ${
-                          catalogTab === 'parcel'
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-500 hover:text-slate-700'
-                        }`}
-                      >
-                        Parcel ({availableParcelCarriers.length})
-                      </button>
-                      {liveFreightProviders.length > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => setCatalogTab('freight')}
-                          className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all ${
-                            catalogTab === 'freight'
-                              ? 'bg-white text-slate-900 shadow-xs'
-                              : 'text-slate-500 hover:text-slate-700'
-                          }`}
-                        >
-                          Freight / LTL ({availableFreightProviders.length})
-                        </button>
-                      ) : (
-                        <div className="py-2 px-3 rounded-lg text-[11px] font-black uppercase tracking-wider text-slate-400 text-center opacity-60 cursor-not-allowed">
-                          Freight (0)
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex-1 overflow-y-auto custom-scrollbar p-4 sm:p-6 bg-slate-50/50 space-y-3">
-                    {catalogTab === 'parcel' ? (
-                      availableParcelCarriers.length === 0 ? (
-                        <div className="bg-white border border-slate-200/80 rounded-2xl text-center py-12 px-6 text-slate-400">
-                          <Truck
-                            size={32}
-                            className="mx-auto mb-3 opacity-50"
-                          />
-                          <p className="text-sm font-black text-slate-700">
-                            {ssCarriers.length === 0
-                              ? 'No ShipStation carriers found'
-                              : catalogSearch
-                                ? 'No matching carriers found'
-                                : 'All ShipStation carriers are already active'}
-                          </p>
-                          <p className="text-xs font-medium mt-1 text-slate-500">
-                            {ssCarriers.length === 0
-                              ? 'Connect carrier accounts in ShipStation first.'
-                              : 'Try another search term or manage active carriers from the main tab.'}
-                          </p>
-                        </div>
-                      ) : (
-                        availableParcelCarriers.map(
-                          ({ platform, existingDoc }) => {
-                            const branding = getPlatformBranding(platform.code);
-                            const acctNum =
-                              platform.accountNumber || 'Primary Account';
-                            const serviceCount = (platform.services || [])
-                              .length;
-
-                            return (
-                              <div
-                                key={platform.id}
-                                className="bg-white border border-slate-200/90 hover:border-brand-gold/70 hover:shadow-md rounded-2xl p-4 shadow-xs transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
-                              >
-                                <div className="flex items-center gap-3.5 min-w-0">
-                                  <div
-                                    className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
-                                    style={{
-                                      backgroundColor: branding.bg,
-                                      color: branding.color,
-                                    }}
-                                  >
-                                    <Truck size={20} />
-                                  </div>
-                                  <div className="min-w-0">
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <p
-                                        className="text-sm font-black text-slate-900 truncate"
-                                        title={platform.name}
-                                      >
-                                        {platform.name}
-                                      </p>
-                                      {existingDoc && (
-                                        <span className="text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200">
-                                          Previously Disabled
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-500 font-semibold">
-                                      <span className="font-mono text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded text-[10px]">
-                                        {acctNum}
-                                      </span>
-                                      <span>{serviceCount} Services</span>
-                                    </div>
-                                  </div>
-                                </div>
-
-                                <button
-                                  onClick={() =>
-                                    openConfigurePanel(
-                                      platform,
-                                      existingDoc,
-                                      true,
-                                    )
-                                  }
-                                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-brand-gold text-[10px] font-black uppercase tracking-widest transition-all active:scale-95 shrink-0"
-                                >
-                                  <Plus size={13} />{' '}
-                                  {existingDoc ? 'Re-Enable' : 'Select'}
-                                </button>
-                              </div>
-                            );
-                          },
-                        )
-                      )
-                    ) : availableFreightProviders.length === 0 ? (
-                      <div className="bg-white border border-slate-200/80 rounded-2xl text-center py-12 px-6 text-slate-400">
-                        <PackageOpen
-                          size={32}
-                          className="mx-auto mb-3 opacity-50"
-                        />
-                        <p className="text-sm font-black text-slate-700">
-                          No available freight providers
-                        </p>
-                        <p className="text-xs font-medium mt-1 text-slate-500">
-                          All ShipStation freight accounts are already active
-                          for this division.
-                        </p>
-                      </div>
-                    ) : (
-                      availableFreightProviders.map(
-                        ({ provider, existingConfig }) => {
-                          const branding = getPlatformBranding(
-                            provider.freight_provider_code,
-                          );
-
-                          return (
-                            <div
-                              key={provider.freight_provider_account_id}
-                              className="bg-white border border-slate-200/90 hover:border-brand-gold/70 hover:shadow-md rounded-2xl p-4 shadow-xs transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
-                            >
-                              <div className="flex items-center gap-3.5 min-w-0">
-                                <div
-                                  className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
-                                  style={{
-                                    backgroundColor: branding.bg,
-                                    color: branding.color,
-                                  }}
-                                >
-                                  <Truck size={20} />
-                                </div>
-                                <div className="min-w-0">
-                                  <p className="text-sm font-black text-slate-900 truncate">
-                                    {provider.nickname ||
-                                      provider.freight_provider_code}
-                                  </p>
-                                  <p className="text-[10px] font-mono font-bold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded inline-block mt-1 max-w-full truncate">
-                                    {provider.freight_provider_account_id}
-                                  </p>
-                                </div>
-                              </div>
-
-                              <button
-                                onClick={() =>
-                                  handleFreightToggle(
-                                    provider,
-                                    existingConfig,
-                                    true,
-                                  )
-                                }
-                                disabled={isSubmitting}
-                                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-brand-gold text-[10px] font-black uppercase tracking-widest transition-all disabled:opacity-50 shrink-0"
-                              >
-                                {isSubmitting ? (
-                                  <Loader2 size={13} className="animate-spin" />
-                                ) : (
-                                  <Plus size={13} />
-                                )}{' '}
-                                Enable
-                              </button>
-                            </div>
-                          );
-                        },
-                      )
-                    )}
-                  </div>
-                </>
-              )}
-
-              {/* --- MODE 2: CONFIGURE CARRIER & SERVICES --- */}
-              {panelMode === 'configure' && selectedPlatform && (
-                <>
-                  {/* Panel Header */}
-                  <div className="p-5 sm:p-6 border-b border-slate-100 bg-white shrink-0">
-                    <div className="flex justify-between items-start gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        {openedFromCatalog && (
-                          <button
-                            onClick={() => setPanelMode('catalog')}
-                            disabled={isSubmitting}
-                            className="p-2 rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0"
-                            title="Back to Carrier Catalog"
-                          >
-                            <ChevronLeft size={18} />
-                          </button>
-                        )}
-                        <div
-                          className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
-                          style={{
-                            backgroundColor: getPlatformBranding(
-                              selectedPlatform.code,
-                            ).bg,
-                            color: getPlatformBranding(selectedPlatform.code)
-                              .color,
-                          }}
-                        >
-                          <Truck size={20} />
-                        </div>
-                        <div className="min-w-0">
-                          <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight leading-tight truncate">
-                            {selectedPlatform.name}
-                          </h3>
-                          <p className="text-[11px] text-slate-500 font-semibold mt-0.5 truncate">
-                            {division?.divisionName} ·{' '}
-                            <span className="font-mono text-slate-600">
-                              {selectedPlatform.accountNumber || 'Primary'}
-                            </span>
-                          </p>
-                        </div>
-                      </div>
-                      <button
-                        onClick={closePanel}
-                        disabled={isSubmitting}
-                        className="text-slate-400 hover:text-slate-700 transition-colors p-2 rounded-xl hover:bg-slate-100 shrink-0"
-                        aria-label="Close panel"
-                      >
-                        <X size={20} />
-                      </button>
-                    </div>
-
-                    {/* Segmented Panel Tabs */}
-                    <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl mt-4">
-                      <button
-                        type="button"
-                        onClick={() => setPanelTab('settings')}
-                        className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all ${
-                          panelTab === 'settings'
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-500 hover:text-slate-700'
-                        }`}
-                      >
-                        Configuration
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPanelTab('services')}
-                        className={`py-2 px-3 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 ${
-                          panelTab === 'services'
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-500 hover:text-slate-700'
-                        }`}
-                      >
-                        <span>Services</span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded-md text-[10px] ${
-                            panelTab === 'services'
-                              ? 'bg-brand-gold/20 text-slate-900'
-                              : 'bg-slate-200/80 text-slate-600'
-                          }`}
-                        >
-                          {enabledServicesCount}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Panel Body */}
-                  <div className="flex-1 overflow-y-auto custom-scrollbar p-4 sm:p-6 bg-slate-50/50">
-                    {/* SETTINGS TAB */}
-                    {panelTab === 'settings' && (
-                      <div className="space-y-4 animate-in fade-in slide-in-from-right-4 duration-300">
-                        <div className="bg-emerald-50/90 border border-emerald-200 text-emerald-800 p-4 rounded-2xl text-xs font-semibold flex items-start gap-3">
-                          <ShieldCheck
-                            size={20}
-                            className="shrink-0 text-emerald-600 mt-0.5"
-                          />
-                          <div>
-                            <p className="font-black text-emerald-900">
-                              Managed via ShipStation
-                            </p>
-                            <p className="mt-0.5 leading-relaxed opacity-90">
-                              This account is securely linked through your
-                              central ShipStation credentials. No local API keys
-                              are required.
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-xs space-y-5">
-                          <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-100">
-                            <div>
-                              <p className="text-sm font-black text-slate-900">
-                                Active for Division
-                              </p>
-                              <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                                {formData.isActive
-                                  ? `Visible and available for ${division?.divisionName}`
-                                  : `Hidden from active carriers for ${division?.divisionName}`}
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setFormData((p) => ({
-                                  ...p,
-                                  isActive: !p.isActive,
-                                }))
-                              }
-                              className="p-1 shrink-0"
-                              aria-label="Toggle carrier active status"
-                            >
-                              {formData.isActive ? (
-                                <ToggleRight
-                                  size={36}
-                                  className="text-emerald-500"
-                                />
-                              ) : (
-                                <ToggleLeft
-                                  size={36}
-                                  className="text-slate-300"
-                                />
-                              )}
-                            </button>
-                          </div>
-
-                          <div>
-                            <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 block">
-                              Account Display Name
-                            </label>
-                            <input
-                              type="text"
-                              required
-                              value={formData.accountName}
-                              onChange={(e) =>
-                                setFormData({
-                                  ...formData,
-                                  accountName: e.target.value,
-                                })
-                              }
-                              placeholder="e.g. Corporate - UPS"
-                              className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-brand-gold/40 focus:border-brand-gold outline-none transition-all"
-                            />
-                          </div>
-
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <div>
-                              <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 block">
-                                ShipStation Account #
-                              </label>
-                              <div className="w-full px-3.5 py-2.5 bg-slate-100/80 border border-slate-200 rounded-xl text-xs font-bold font-mono text-slate-600 truncate">
-                                {selectedPlatform.accountNumber ||
-                                  'Primary Account'}
-                              </div>
-                            </div>
-
-                            <div>
-                              <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 block">
-                                Carrier Code
-                              </label>
-                              <div className="w-full px-3.5 py-2.5 bg-slate-100/80 border border-slate-200 rounded-xl text-xs font-bold font-mono text-slate-600 uppercase truncate">
-                                {selectedPlatform.code || 'N/A'}
-                              </div>
-                            </div>
-                          </div>
-
-                          {!formData.isActive && (
-                            <div className="bg-amber-50 border border-amber-200/80 text-amber-800 px-3.5 py-2.5 rounded-xl text-[11px] font-semibold flex items-center gap-2">
-                              <LinkIcon size={14} className="shrink-0" />
-                              <span>
-                                Saving while inactive removes this card from the
-                                active tab. You can re-enable it anytime from
-                                Add Carrier.
-                              </span>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* SERVICES TAB */}
-                    {panelTab === 'services' && (
-                      <div className="space-y-4 animate-in fade-in slide-in-from-right-4 duration-300">
-                        {/* Search + Bulk Actions */}
-                        <div className="space-y-2.5">
-                          <div className="relative">
-                            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                            <input
-                              type="text"
-                              placeholder="Filter services by name or code..."
-                              value={serviceSearch}
-                              onChange={(e) => setServiceSearch(e.target.value)}
-                              className="w-full pl-10 pr-9 py-2.5 bg-white border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 placeholder:text-slate-400 focus:ring-2 focus:ring-brand-gold/40 focus:border-brand-gold outline-none shadow-xs"
-                            />
-                            {serviceSearch && (
-                              <button
-                                type="button"
-                                onClick={() => setServiceSearch('')}
-                                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 rounded-lg"
-                                aria-label="Clear service search"
-                              >
-                                <X size={14} />
-                              </button>
-                            )}
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2 px-1">
-                            <span className="text-[11px] font-bold text-slate-500">
-                              <span className="text-slate-900 font-black">
-                                {enabledServicesCount}
-                              </span>{' '}
-                              of {formData.enabledServices.length} enabled
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => handleBulkServiceToggle(true)}
-                                className="px-3 py-1.5 bg-white border border-slate-200 hover:border-emerald-300 hover:text-emerald-700 hover:bg-emerald-50/50 rounded-lg text-[10px] font-black uppercase tracking-widest text-slate-600 transition-colors"
-                              >
-                                Enable All
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleBulkServiceToggle(false)}
-                                className="px-3 py-1.5 bg-white border border-slate-200 hover:border-slate-300 hover:bg-slate-100 rounded-lg text-[10px] font-black uppercase tracking-widest text-slate-500 transition-colors"
-                              >
-                                Clear
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-
-                        {formData.enabledServices.length === 0 ? (
-                          <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm font-bold text-slate-400">
-                            No services provided by this carrier.
-                          </div>
-                        ) : filteredConfigServices.length === 0 ? (
-                          <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-xs font-bold text-slate-400">
-                            No services match "{serviceSearch}".
-                          </div>
-                        ) : (
-                          <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xs overflow-hidden divide-y divide-slate-100">
-                            {filteredConfigServices.map((service) => (
-                              <button
-                                key={service.serviceCode}
-                                type="button"
-                                onClick={() =>
-                                  handleServiceToggle(service.serviceCode)
-                                }
-                                className={`w-full text-left flex items-center justify-between gap-3 p-3.5 sm:p-4 transition-colors ${
-                                  service.isActive
-                                    ? 'bg-emerald-50/40 hover:bg-emerald-50/70'
-                                    : 'hover:bg-slate-50'
-                                }`}
-                              >
-                                <div className="min-w-0">
-                                  <p
-                                    className={`text-sm font-bold truncate ${
-                                      service.isActive
-                                        ? 'text-slate-900'
-                                        : 'text-slate-700'
-                                    }`}
-                                    title={service.serviceName}
-                                  >
-                                    {service.serviceName}
-                                  </p>
-                                  <p className="text-[10px] font-mono text-slate-400 tracking-wider mt-0.5 truncate">
-                                    {service.serviceCode}
-                                  </p>
-                                </div>
-                                <span className="shrink-0">
-                                  {service.isActive ? (
-                                    <ToggleRight
-                                      size={30}
-                                      className="text-emerald-500"
-                                    />
-                                  ) : (
-                                    <ToggleLeft
-                                      size={30}
-                                      className="text-slate-300"
-                                    />
-                                  )}
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Panel Footer */}
-                  <div className="p-4 sm:p-6 border-t border-slate-100 bg-white flex items-center gap-3 shrink-0">
-                    <button
-                      type="button"
-                      onClick={closePanel}
-                      disabled={isSubmitting}
-                      className="px-4 py-3.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 font-black text-xs uppercase tracking-widest transition-colors disabled:opacity-60"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      onClick={handleSave}
-                      disabled={isSubmitting}
-                      className="flex-1 flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-brand-gold font-black py-3.5 px-4 rounded-xl transition-all shadow-md active:scale-95 disabled:opacity-70 text-xs uppercase tracking-widest"
-                    >
-                      {isSubmitting ? (
-                        <Loader2 size={16} className="animate-spin" />
-                      ) : (
-                        <>
-                          <Save size={16} />{' '}
-                          {openedFromCatalog
-                            ? 'Add & Save Carrier'
-                            : 'Save Configuration'}
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </>
-              )}
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      {/* Portal Slide-Over Panel to document.body so parent blur/transforms never clip it */}
+      {typeof document !== 'undefined'
+        ? createPortal(slideOverDrawer, document.body)
+        : slideOverDrawer}
     </div>
   );
 }

@@ -60,6 +60,7 @@ import LifecycleTimestampsPanel, {
 } from '../components/division-detail/LifecycleTimestampsPanel';
 
 const generateLocalId = () => `loc_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+const isMongoObjectId = (val) => /^[0-9a-fA-F]{24}$/.test(String(val || ''));
 
 // Helper to match both native COBRA SKU and NetSuite corporateSku
 const findMatchingInventoryItem = (inventoryData, sku) => {
@@ -70,6 +71,30 @@ const findMatchingInventoryItem = (inventoryData, sku) => {
       String(inv.sku || '').trim().toLowerCase() === normalized ||
       String(inv.corporateSku || '').trim().toLowerCase() === normalized
   );
+};
+
+// Derive default package dimensions (in inches) from matched inventory item dimensions
+const deriveDefaultPackageDimensions = (mappedItems = []) => {
+  let maxLength = 0;
+  let maxWidth = 0;
+  let stackedHeight = 0;
+
+  mappedItems.forEach((item) => {
+    const l = Number(item.length) || 0;
+    const w = Number(item.width) || 0;
+    const h = Number(item.height) || 0;
+    const qty = Math.max(1, Number(item.qty) || 1);
+
+    if (l > maxLength) maxLength = l;
+    if (w > maxWidth) maxWidth = w;
+    if (h > 0) stackedHeight += h * qty;
+  });
+
+  return {
+    length: maxLength > 0 ? Number(maxLength.toFixed(2)) : 10,
+    width: maxWidth > 0 ? Number(maxWidth.toFixed(2)) : 10,
+    height: stackedHeight > 0 ? Number(stackedHeight.toFixed(2)) : 10,
+  };
 };
 
 // Helper to safely parse MongoDB ISO Dates into local datetime-local input formats
@@ -115,7 +140,7 @@ export default function OrderDetailsPage() {
   const navigate = useNavigate();
   const dispatch = useDispatch();
 
-  const isValidMongoId = /^[0-9a-fA-F]{24}$/.test(id || '');
+  const isValidMongoId = isMongoObjectId(id);
 
   // Access core Redux state
   const { currentOrder, status: orderLoadStatus, error: orderError } = useSelector((state) => state.orders || {});
@@ -228,9 +253,9 @@ export default function OrderDetailsPage() {
     }
   };
 
-  // For NetSuite orders, keep shippingCost at 0 until ShipStation creates the label
+  // For NetSuite/WooCommerce orders, keep shippingCost at 0 until ShipStation creates the label
   const effectiveShippingCost =
-    isNetSuiteOrder && !hasShipStationLabel
+    (isNetSuiteOrder || isWooCommerceOrder) && !hasShipStationLabel
       ? 0
       : Number(shipping.shippingCost || 0);
 
@@ -252,6 +277,30 @@ export default function OrderDetailsPage() {
   const orderCreatorName = orderCreator
     ? (orderCreator.name || orderCreator.firstName || orderCreator.email)
     : (isNetSuiteOrder ? 'NetSuite Import' : isWooCommerceOrder ? 'WooCommerce Import' : null);
+
+  // Helper to build a consistent shippingDetails payload (preserves carrierId & shipStationId)
+  const buildShippingDetailsPayload = (pkgs, overrides = {}) => ({
+    ...currentOrder.shippingDetails,
+    ...(isMongoObjectId(shipping.carrierId) ? { carrierId: shipping.carrierId } : {}),
+    carrierType: shipping.carrierType,
+    serviceCode: shipping.serviceCode,
+    shipStationId: shipping.shipStationId || currentOrder.shippingDetails?.shipStationId || '',
+    trackingNumber: shipping.trackingNumber,
+    shippingCost: effectiveShippingCost,
+    cartoons: Number(cartoonsCount) || 0,
+    pallets: Number(palletsCount) || 0,
+    totalBoxes: pkgs.length,
+    totalWeightOunces: finalPayloadWeightOz,
+    manuallyAdjustedWeightOunces: manualAdjustmentOz,
+    packages: pkgs.map(p => ({
+      packageCode: p.packageCode || 'package',
+      weightInOunces: Number(p.weightInOunces) || 16,
+      length: Number(p.length) || 10,
+      width: Number(p.width) || 10,
+      height: Number(p.height) || 10
+    })),
+    ...overrides
+  });
 
   useEffect(() => {
     const customerId = currentOrder?.customer?._id || currentOrder?.customer;
@@ -405,7 +454,9 @@ export default function OrderDetailsPage() {
 
   useEffect(() => {
     if (currentOrder) {
-      const orderIsNetSuite = currentOrder.orderSource === 'NETSUITE';
+      const orderIsExternal =
+        currentOrder.orderSource === 'NETSUITE' ||
+        currentOrder.orderSource === 'WOOCOMMERCE';
       const orderHasLabel = Boolean(
         currentOrder?.shipstationDetails?.labelId ||
         currentOrder?.shipstationOrder?.labelId ||
@@ -430,7 +481,7 @@ export default function OrderDetailsPage() {
         serviceCode: currentOrder.shippingDetails?.serviceCode || '',
         trackingNumber: currentOrder.shippingDetails?.trackingNumber || '',
         shippingCost:
-          orderIsNetSuite && !orderHasLabel
+          orderIsExternal && !orderHasLabel
             ? 0
             : currentOrder.shippingDetails?.shippingCost || 0,
         shipStationId: currentOrder.shippingDetails?.shipStationId || ''
@@ -459,24 +510,36 @@ export default function OrderDetailsPage() {
           sku: i.sku,
           qty: i.quantity,
           price: i.unitPrice,
-          weight: matchedStock?.weight ?? i.weight ?? 0
+          weight: matchedStock?.weight ?? i.weight ?? 0,
+          length: matchedStock?.length ?? i.length ?? 0,
+          width: matchedStock?.width ?? i.width ?? 0,
+          height: matchedStock?.height ?? i.height ?? 0,
         };
       }) || [];
 
       setItems(mappedItems);
+
+      const defaultDims = deriveDefaultPackageDimensions(mappedItems);
 
       if (currentOrder.shippingDetails?.packages && currentOrder.shippingDetails.packages.length > 0) {
         setPackages(currentOrder.shippingDetails.packages.map(p => ({
           id: generateLocalId(),
           packageCode: p.packageCode || 'package',
           weightInOunces: p.weightInOunces || 16,
-          length: p.length || 10,
-          width: p.width || 10,
-          height: p.height || 10
+          length: Number(p.length) > 0 ? Number(p.length) : defaultDims.length,
+          width: Number(p.width) > 0 ? Number(p.width) : defaultDims.width,
+          height: Number(p.height) > 0 ? Number(p.height) : defaultDims.height,
         })));
       } else {
         const calculatedOz = currentOrder.shippingDetails?.totalWeightOunces || mappedItems.reduce((acc, item) => acc + (Number(item.weight) * Number(item.qty)), 0);
-        setPackages([{ id: generateLocalId(), packageCode: 'package', weightInOunces: calculatedOz > 0 ? calculatedOz : 16, length: 10, width: 10, height: 10 }]);
+        setPackages([{
+          id: generateLocalId(),
+          packageCode: 'package',
+          weightInOunces: calculatedOz > 0 ? calculatedOz : 16,
+          length: defaultDims.length,
+          width: defaultDims.width,
+          height: defaultDims.height,
+        }]);
       }
     }
   }, [currentOrder, inventoryData]);
@@ -520,7 +583,20 @@ export default function OrderDetailsPage() {
     }
   };
 
-  const addPackage = () => setPackages(prev => [...prev, { id: generateLocalId(), packageCode: 'package', weightInOunces: 16, length: 10, width: 10, height: 10 }]);
+  const addPackage = () => {
+    const defaultDims = deriveDefaultPackageDimensions(items);
+    setPackages(prev => [
+      ...prev,
+      {
+        id: generateLocalId(),
+        packageCode: 'package',
+        weightInOunces: 16,
+        length: defaultDims.length,
+        width: defaultDims.width,
+        height: defaultDims.height,
+      }
+    ]);
+  };
   const updatePackage = (pkgId, field, value) => setPackages(prev => prev.map(p => p.id === pkgId ? { ...p, [field]: value } : p));
   const removePackage = (pkgId) => setPackages(prev => prev.filter(p => p.id !== pkgId));
 
@@ -584,8 +660,22 @@ export default function OrderDetailsPage() {
   };
 
   // Fires instantly when the "Save Metrics" button is pressed inside the ShippingPanel modal
-  const handleDirectSaveMetrics = async (newTotalWeightOz, newTotalBoxes, newCartons, newPallets) => {
+  const handleDirectSaveMetrics = async (
+    newTotalWeightOz,
+    newTotalBoxes,
+    newCartons,
+    newPallets,
+    newDimensions = null
+  ) => {
     const newManualAdjustment = derivedItemWeightOz > 0 ? (newTotalWeightOz - derivedItemWeightOz) : 0;
+    const defaultDims = deriveDefaultPackageDimensions(items);
+
+    const resolvedLength =
+      newDimensions && Number(newDimensions.length) > 0 ? Number(newDimensions.length) : null;
+    const resolvedWidth =
+      newDimensions && Number(newDimensions.width) > 0 ? Number(newDimensions.width) : null;
+    const resolvedHeight =
+      newDimensions && Number(newDimensions.height) > 0 ? Number(newDimensions.height) : null;
 
     let currentPkgs = [...packages];
 
@@ -593,7 +683,14 @@ export default function OrderDetailsPage() {
       if (newTotalBoxes > currentPkgs.length) {
         const diff = newTotalBoxes - currentPkgs.length;
         for (let i = 0; i < diff; i++) {
-          currentPkgs.push({ id: generateLocalId(), packageCode: 'package', weightInOunces: 0, length: 10, width: 10, height: 10 });
+          currentPkgs.push({
+            id: generateLocalId(),
+            packageCode: 'package',
+            weightInOunces: 0,
+            length: resolvedLength ?? defaultDims.length,
+            width: resolvedWidth ?? defaultDims.width,
+            height: resolvedHeight ?? defaultDims.height,
+          });
         }
       } else if (newTotalBoxes > 0) {
         currentPkgs = currentPkgs.slice(0, newTotalBoxes);
@@ -604,7 +701,10 @@ export default function OrderDetailsPage() {
 
     currentPkgs = currentPkgs.map(p => ({
       ...p,
-      weightInOunces: Number(weightPerBox.toFixed(2))
+      weightInOunces: Number(weightPerBox.toFixed(2)),
+      length: resolvedLength ?? (Number(p.length) || defaultDims.length),
+      width: resolvedWidth ?? (Number(p.width) || defaultDims.width),
+      height: resolvedHeight ?? (Number(p.height) || defaultDims.height),
     }));
 
     setPackages(currentPkgs);
@@ -612,22 +712,13 @@ export default function OrderDetailsPage() {
     setPalletsCount(newPallets);
 
     const payload = {
-      shippingDetails: {
-        ...currentOrder.shippingDetails,
-        shippingCost: effectiveShippingCost,
+      shippingDetails: buildShippingDetailsPayload(currentPkgs, {
         cartoons: Number(newCartons) || 0,
         pallets: Number(newPallets) || 0,
         totalBoxes: currentPkgs.length,
         totalWeightOunces: newTotalWeightOz,
         manuallyAdjustedWeightOunces: newManualAdjustment,
-        packages: currentPkgs.map(p => ({
-          packageCode: p.packageCode || 'package',
-          weightInOunces: Number(p.weightInOunces) || 16,
-          length: Number(p.length) || 10,
-          width: Number(p.width) || 10,
-          height: Number(p.height) || 10
-        }))
-      }
+      })
     };
 
     try {
@@ -927,10 +1018,10 @@ export default function OrderDetailsPage() {
 
     let payloadPackages = [...packages];
     if (payloadPackages.length === 1 && derivedItemWeightOz > 0 && manualAdjustmentOz === 0) {
-      payloadPackages[0].weightInOunces = derivedItemWeightOz;
+      payloadPackages[0] = { ...payloadPackages[0], weightInOunces: derivedItemWeightOz };
       setPackages(payloadPackages);
     } else if (payloadPackages.length === 1 && derivedItemWeightOz > 0 && manualAdjustmentOz !== 0) {
-      payloadPackages[0].weightInOunces = finalPayloadWeightOz;
+      payloadPackages[0] = { ...payloadPackages[0], weightInOunces: finalPayloadWeightOz };
       setPackages(payloadPackages);
     }
 
@@ -954,25 +1045,7 @@ export default function OrderDetailsPage() {
         zip: address.zip,
         country: address.country
       },
-      shippingDetails: {
-        ...currentOrder.shippingDetails,
-        carrierType: shipping.carrierType,
-        serviceCode: shipping.serviceCode,
-        trackingNumber: shipping.trackingNumber,
-        shippingCost: effectiveShippingCost,
-        cartoons: Number(cartoonsCount) || 0,
-        pallets: Number(palletsCount) || 0,
-        totalBoxes: payloadPackages.length,
-        totalWeightOunces: finalPayloadWeightOz,
-        manuallyAdjustedWeightOunces: manualAdjustmentOz,
-        packages: payloadPackages.map(p => ({
-          packageCode: p.packageCode || 'package',
-          weightInOunces: Number(p.weightInOunces) || 16,
-          length: Number(p.length) || 10,
-          width: Number(p.width) || 10,
-          height: Number(p.height) || 10
-        }))
-      },
+      shippingDetails: buildShippingDetailsPayload(payloadPackages),
       processingFees: processingFeesPreview,
       items: items.map(item => ({
         sku: item.sku,
@@ -1031,25 +1104,7 @@ export default function OrderDetailsPage() {
         zip: address.zip,
         country: address.country
       },
-      shippingDetails: {
-        ...currentOrder.shippingDetails,
-        carrierType: shipping.carrierType,
-        serviceCode: shipping.serviceCode,
-        trackingNumber: shipping.trackingNumber,
-        shippingCost: effectiveShippingCost,
-        cartoons: Number(cartoonsCount) || 0,
-        pallets: Number(palletsCount) || 0,
-        totalBoxes: packages.length,
-        totalWeightOunces: finalPayloadWeightOz,
-        manuallyAdjustedWeightOunces: manualAdjustmentOz,
-        packages: packages.map(p => ({
-          packageCode: p.packageCode || 'package',
-          weightInOunces: Number(p.weightInOunces) || 16,
-          length: Number(p.length) || 10,
-          width: Number(p.width) || 10,
-          height: Number(p.height) || 10
-        }))
-      },
+      shippingDetails: buildShippingDetailsPayload(packages),
       processingFees: processingFeesPreview,
       items: items.map(item => ({
         sku: item.sku,
@@ -1127,28 +1182,16 @@ export default function OrderDetailsPage() {
       processingFees: processingFeesPreview
     };
 
-    // 2. Prepare Database Update Payload (ensure status & shipmentCreatedAt are saved)
+    // 2. Prepare Database Update Payload (ensure status, carrierId & shipmentCreatedAt are saved)
     const updatePayload = {
       status: 'Picked',
       shipmentCreatedAt: shipmentCreatedAt
         ? new Date(shipmentCreatedAt).toISOString()
         : new Date().toISOString(),
-      shippingDetails: {
-        ...currentOrder.shippingDetails,
-        shippingCost: effectiveShippingCost,
+      shippingDetails: buildShippingDetailsPayload(packages, {
         cartoons: activeCartons,
         pallets: Number(palletsCount) || 0,
-        totalBoxes: packages.length,
-        totalWeightOunces: finalPayloadWeightOz,
-        manuallyAdjustedWeightOunces: manualAdjustmentOz,
-        packages: packages.map(p => ({
-          packageCode: p.packageCode || 'package',
-          weightInOunces: Number(p.weightInOunces) || 16,
-          length: Number(p.length) || 10,
-          width: Number(p.width) || 10,
-          height: Number(p.height) || 10
-        }))
-      }
+      })
     };
 
     try {

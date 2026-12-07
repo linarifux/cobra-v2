@@ -1,33 +1,107 @@
+import mongoose from 'mongoose';
 import Carrier from '../models/Carrier.js';
 import { catchAsync } from '../utils/catchAsync.js';
 import AppError from '../utils/AppError.js';
+
+// Strictly sanitize enabledServices to match carrierServiceSchema
+const sanitizeEnabledServices = (services) => {
+  if (!Array.isArray(services)) return [];
+  return services
+    .filter((svc) => svc && String(svc.serviceCode || '').trim())
+    .map((svc) => {
+      const serviceCode = String(svc.serviceCode).trim();
+      const serviceName = String(svc.serviceName || serviceCode).trim();
+      return {
+        serviceCode,
+        serviceName,
+        isActive: Boolean(svc.isActive),
+      };
+    });
+};
+
+// Build a clean payload strictly matching models/Carrier.js
+const buildCarrierPayload = (body = {}, fallbackDivisionId = null, isPartial = false) => {
+  const payload = {};
+
+  const division = body.division || fallbackDivisionId;
+  if (division !== undefined && division !== null && division !== '') {
+    payload.division = division;
+  }
+
+  if (!isPartial || Object.prototype.hasOwnProperty.call(body, 'shipStationId')) {
+    if (body.shipStationId !== undefined) {
+      payload.shipStationId = String(body.shipStationId).trim();
+    }
+  }
+
+  if (!isPartial || Object.prototype.hasOwnProperty.call(body, 'carrierType')) {
+    if (body.carrierType !== undefined) {
+      payload.carrierType = String(body.carrierType).trim();
+    }
+  }
+
+  if (!isPartial || Object.prototype.hasOwnProperty.call(body, 'accountName')) {
+    if (body.accountName !== undefined) {
+      payload.accountName = String(body.accountName).trim();
+    }
+  }
+
+  if (!isPartial || Object.prototype.hasOwnProperty.call(body, 'accountNumber')) {
+    payload.accountNumber = String(body.accountNumber ?? '').trim();
+  }
+
+  if (!isPartial || Object.prototype.hasOwnProperty.call(body, 'orderOfServices')) {
+    const parsedOrder = Number(body.orderOfServices);
+    payload.orderOfServices = Number.isFinite(parsedOrder) ? parsedOrder : 0;
+  }
+
+  if (!isPartial || Object.prototype.hasOwnProperty.call(body, 'isActive')) {
+    payload.isActive = body.isActive !== undefined ? Boolean(body.isActive) : true;
+  }
+
+  if (!isPartial || Object.prototype.hasOwnProperty.call(body, 'enabledServices')) {
+    payload.enabledServices = sanitizeEnabledServices(body.enabledServices);
+  }
+
+  return payload;
+};
 
 // @desc    Configure/Add a new carrier integration (Division Scoped)
 // @route   POST /api/v1/carriers
 // @route   POST /api/v1/divisions/:divisionId/carriers
 export const createCarrier = catchAsync(async (req, res, next) => {
-  // 1. Support nested routes: Grab division ID from the URL if not provided in the body
-  if (!req.body.division) req.body.division = req.params.divisionId;
+  const payload = buildCarrierPayload(req.body, req.params.divisionId, false);
 
-  if (!req.body.division) {
+  if (!payload.division) {
     return next(new AppError('A division ID is required to configure a carrier.', 400));
   }
+  if (!payload.shipStationId || !payload.carrierType || !payload.accountName) {
+    return next(
+      new AppError('ShipStation ID, carrier code, and account display name are required.', 400),
+    );
+  }
 
-  // 2. Enforce the Compound Index manually for a cleaner error message
-  const existingCarrier = await Carrier.findOne({ 
-    division: req.body.division, 
-    carrierType: req.body.carrierType 
+  // Enforce the { division, carrierType } compound unique index with a clear message
+  const existingCarrier = await Carrier.findOne({
+    division: payload.division,
+    carrierType: payload.carrierType,
   });
 
   if (existingCarrier) {
-    return next(new AppError(`${req.body.carrierType} is already configured for this division. Please update the existing profile instead.`, 400));
+    return next(
+      new AppError(
+        `${payload.carrierType} is already configured for this division. Please update the existing profile instead.`,
+        400,
+      ),
+    );
   }
 
-  const carrier = await Carrier.create(req.body);
+  const carrier = await Carrier.create(payload);
+  await carrier.populate('division', 'divisionName divisionCode');
 
   res.status(201).json({
     status: 'success',
-    data: { carrier }
+    data: { carrier },
   });
 });
 
@@ -35,28 +109,34 @@ export const createCarrier = catchAsync(async (req, res, next) => {
 // @route   GET /api/v1/carriers
 // @route   GET /api/v1/divisions/:divisionId/carriers
 export const getAllCarriers = catchAsync(async (req, res, next) => {
-  // 1. Support nested routes: If accessed via division route, apply filter
-  let filter = {};
-  if (req.params.divisionId) {
-    filter = { division: req.params.divisionId };
+  const filter = {};
+  const divisionFilter = req.params.divisionId || req.query.division;
+  if (divisionFilter) {
+    filter.division = divisionFilter;
   }
 
-  // Populate the division name so the frontend can display it if needed
   const carriers = await Carrier.find(filter)
     .populate('division', 'divisionName divisionCode')
-    .sort('carrierType');
+    .sort({ orderOfServices: 1, carrierType: 1 });
 
   res.status(200).json({
     status: 'success',
     results: carriers.length,
-    data: { carriers }
+    data: { carriers },
   });
 });
 
 // @desc    Get a single carrier configuration by ID
 // @route   GET /api/v1/carriers/:id
 export const getCarrierById = catchAsync(async (req, res, next) => {
-  const carrier = await Carrier.findById(req.params.id).populate('division', 'divisionName divisionCode');
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    return next(new AppError('Invalid carrier ID format', 400));
+  }
+
+  const carrier = await Carrier.findById(req.params.id).populate(
+    'division',
+    'divisionName divisionCode',
+  );
 
   if (!carrier) {
     return next(new AppError('No carrier configuration found with that ID', 404));
@@ -64,35 +144,95 @@ export const getCarrierById = catchAsync(async (req, res, next) => {
 
   res.status(200).json({
     status: 'success',
-    data: { carrier }
+    data: { carrier },
   });
 });
 
 // @desc    Update credentials or services for a carrier
 // @route   PUT /api/v1/carriers/:id
 export const updateCarrier = catchAsync(async (req, res, next) => {
-  const carrier = await Carrier.findByIdAndUpdate(
-    req.params.id,
-    req.body,
-    {
-      new: true,
-      runValidators: true
-    }
-  );
+  const updatePayload = buildCarrierPayload(req.body, req.params.divisionId, true);
 
-  if (!carrier) {
+  let targetCarrier = null;
+
+  // 1. Primary lookup by MongoDB _id
+  if (mongoose.Types.ObjectId.isValid(req.params.id)) {
+    targetCarrier = await Carrier.findById(req.params.id);
+  }
+
+  // 2. Fallback lookup by compound unique key { division, carrierType } if the client sent a stale _id
+  if (!targetCarrier && updatePayload.division && updatePayload.carrierType) {
+    targetCarrier = await Carrier.findOne({
+      division: updatePayload.division,
+      carrierType: updatePayload.carrierType,
+    });
+  }
+
+  // 3. If still not found: recover cleanly when a full valid Carrier payload is provided, else return 404
+  if (!targetCarrier) {
+    const hasFullPayload = Boolean(
+      updatePayload.division &&
+        updatePayload.shipStationId &&
+        updatePayload.carrierType &&
+        updatePayload.accountName,
+    );
+
+    if (hasFullPayload) {
+      const created = await Carrier.create(
+        buildCarrierPayload(req.body, req.params.divisionId, false),
+      );
+      await created.populate('division', 'divisionName divisionCode');
+
+      return res.status(201).json({
+        status: 'success',
+        data: { carrier: created },
+      });
+    }
+
     return next(new AppError('No carrier found with that ID', 404));
   }
 
+  // Prevent colliding with another carrier's { division, carrierType } unique index
+  const nextDivision = updatePayload.division || targetCarrier.division;
+  const nextCarrierType = updatePayload.carrierType || targetCarrier.carrierType;
+
+  const conflict = await Carrier.findOne({
+    _id: { $ne: targetCarrier._id },
+    division: nextDivision,
+    carrierType: nextCarrierType,
+  });
+
+  if (conflict) {
+    return next(
+      new AppError(
+        `${nextCarrierType} is already configured for this division on another profile.`,
+        400,
+      ),
+    );
+  }
+
+  const carrier = await Carrier.findByIdAndUpdate(
+    targetCarrier._id,
+    updatePayload,
+    {
+      new: true,
+      runValidators: true,
+    },
+  ).populate('division', 'divisionName divisionCode');
+
   res.status(200).json({
     status: 'success',
-    data: { carrier }
+    data: { carrier },
   });
 });
 
 // @desc    Remove a carrier integration profile
 // @route   DELETE /api/v1/carriers/:id
 export const deleteCarrier = catchAsync(async (req, res, next) => {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    return next(new AppError('Invalid carrier ID format', 400));
+  }
+
   const carrier = await Carrier.findByIdAndDelete(req.params.id);
 
   if (!carrier) {
@@ -101,6 +241,6 @@ export const deleteCarrier = catchAsync(async (req, res, next) => {
 
   res.status(204).json({
     status: 'success',
-    data: null
+    data: null,
   });
 });
