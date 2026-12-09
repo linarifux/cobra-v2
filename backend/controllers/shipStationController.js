@@ -138,9 +138,9 @@ const mapPackages = (packages, totalWeightInOunces = 16) => {
       },
       dimensions: {
         unit: "inch",
-        length: Number(pkg.length) || 10,
-        width: Number(pkg.width) || 10,
-        height: Number(pkg.height) || 10,
+        length: Number(pkg.length),
+        width: Number(pkg.width),
+        height: Number(pkg.height),
       },
     }));
   }
