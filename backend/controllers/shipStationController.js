@@ -10,6 +10,7 @@ import Shipment from "../models/Shipment.js";
 import { catchAsync } from "../utils/catchAsync.js";
 import AppError from "../utils/AppError.js";
 import {
+  clearShipStationServiceCache,
   getRates,
   getWarehouses,
   getCarriers,
@@ -18,23 +19,86 @@ import {
   createShipment,
   updateShipment,
   restoreShipment,
+  getLabelById,
   getLabelByExternalId,
+  getLabelsByShipmentId,
   cancelShipment,
   voidLabel,
   createLabelForShipment,
   fetchLabelBufferAsBase64,
+  createTag,
   addTagToShipment,
   removeTagFromShipment,
   getRateShoppers,
   getRatesWithShipmentId,
   getFreightProviders,
   getShipmentById,
+  getShipments,
   getShipmentsByStoreId,
 } from "../services/shipStationService.js";
 
-// Fallback to 08036 if not set in .env
 const originZip =
   process.env.SHIPSTATION_ORIGIN_ZIP?.replace(/['"]/g, "").trim() || "08036";
+
+// Single-flight deduplication + cooldown for batch sync
+let activeBatchSyncPromise = null;
+let lastBatchSyncResult = null;
+let lastBatchSyncAt = 0;
+const BATCH_SYNC_COOLDOWN_MS = 20 * 1000;
+
+// Bounded concurrency helper to prevent ShipStation 429 bursts
+const runWithConcurrency = async (items, limit, worker) => {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const results = new Array(items.length);
+  let cursor = 0;
+
+  const runner = async () => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      results[idx] = await worker(items[idx], idx);
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, () => runner()),
+  );
+  return results;
+};
+
+// Lightweight projection for OrdersPage list view (~95% payload reduction)
+const toSlimStoreShipment = (sh) => {
+  const shipTo = sh?.ship_to || {};
+  return {
+    shipment_id: sh?.shipment_id || sh?.shipmentId || "",
+    shipment_number: sh?.shipment_number || "",
+    external_shipment_id: sh?.external_shipment_id || "",
+    shipment_status: sh?.shipment_status || sh?.shipmentStatus || "pending",
+    created_at: sh?.created_at || sh?.ship_date || null,
+    ship_date: sh?.ship_date || null,
+    carrier_code: sh?.carrier_code || "",
+    service_code: sh?.service_code || "",
+    ship_to: {
+      name: shipTo.name || "",
+      company_name: shipTo.company_name || "",
+      email: shipTo.email || "",
+      phone: shipTo.phone || "",
+      address_line1: shipTo.address_line1 || "",
+      address_line2: shipTo.address_line2 || "",
+      city_locality: shipTo.city_locality || "",
+      state_province: shipTo.state_province || "",
+      postal_code: shipTo.postal_code || "",
+      country_code: shipTo.country_code || "US",
+    },
+    items: Array.isArray(sh?.items)
+      ? sh.items.map((item) => ({
+          sku: item.sku || "UNKNOWN",
+          name: item.name || "WooCommerce Item",
+          quantity: Number(item.quantity) || 1,
+        }))
+      : [],
+  };
+};
 
 // --- HELPER: Normalize Country to ISO-Alpha 2 ---
 const normalizeCountry = (countryStr) => {
@@ -48,7 +112,7 @@ const normalizeCountry = (countryStr) => {
   return countryStr.substring(0, 2).toUpperCase();
 };
 
-// --- HELPER: Strictly Pure Ship From Address (No Brand Names or c/o) ---
+// --- HELPER: Strictly Pure Ship From Address ---
 const getMIKROShipFrom = () => ({
   name: "MI-KRO Industries",
   company_name: "MI-KRO Industries",
@@ -92,7 +156,7 @@ const mapPackages = (packages, totalWeightInOunces = 16) => {
   ];
 };
 
-// --- HELPER: Resolve Division Tag from MongoDB (Prioritizes Division.tagName) ---
+// --- HELPER: Resolve Division Tag from MongoDB ---
 const resolveDivisionTagInfo = async (order) => {
   const divObj =
     order?.division && typeof order.division === "object"
@@ -102,11 +166,10 @@ const resolveDivisionTagInfo = async (order) => {
 
   let divisionDoc = divObj;
 
-  // Always fetch fresh tagName from DB if missing or division is unpopulated
   if (divisionId && !divObj?.tagName) {
-    const freshDivision = await Division.findById(divisionId).select(
-      "tagName divisionCode divisionName",
-    );
+    const freshDivision = await Division.findById(divisionId)
+      .select("tagName divisionCode divisionName")
+      .lean();
     if (freshDivision) {
       divisionDoc = freshDivision;
     }
@@ -118,7 +181,6 @@ const resolveDivisionTagInfo = async (order) => {
 
   const desiredTag = tagName || divisionCode || divisionName || "";
 
-  // Collect fallback tags that should be cleaned up if a custom tagName is now set
   const staleCandidates = [divisionCode, divisionName].filter(
     (candidate) => candidate && candidate !== desiredTag,
   );
@@ -131,20 +193,21 @@ export const syncShipmentDivisionTag = async (
   shipmentId,
   order,
   existingShipmentTags = [],
+  overrideTagName = "",
 ) => {
   if (!shipmentId || !order) return null;
 
-  const { desiredTag, staleCandidates } = await resolveDivisionTagInfo(order);
+  const { desiredTag: resolvedTag, staleCandidates } =
+    await resolveDivisionTagInfo(order);
+  const desiredTag = String(resolvedTag || overrideTagName || "").trim();
   if (!desiredTag) return null;
 
-  const existingTagNames = (Array.isArray(existingShipmentTags)
-    ? existingShipmentTags
-    : []
+  const existingTagNames = (
+    Array.isArray(existingShipmentTags) ? existingShipmentTags : []
   )
     .map((t) => (typeof t === "string" ? t : t?.name))
     .filter(Boolean);
 
-  // If the shipment currently carries an outdated fallback tag (e.g., divisionCode before tagName was added), remove it
   for (const staleTag of staleCandidates) {
     const hasStaleTag = existingTagNames.some(
       (name) => name.toLowerCase() === staleTag.toLowerCase(),
@@ -161,7 +224,6 @@ export const syncShipmentDivisionTag = async (
     }
   }
 
-  // Attach the current division tag (ShipStation v2 auto-creates the tag if it doesn't exist)
   const alreadyHasDesiredTag = existingTagNames.some(
     (name) => name.toLowerCase() === desiredTag.toLowerCase(),
   );
@@ -170,11 +232,16 @@ export const syncShipmentDivisionTag = async (
     try {
       await addTagToShipment(shipmentId, desiredTag);
     } catch (tagError) {
-      console.warn(
-        `[ShipStation Warning]: Failed to assign tag '${desiredTag}' to shipment ${shipmentId}:`,
-        tagError.message,
-      );
-      return null;
+      try {
+        await createTag(desiredTag);
+        await addTagToShipment(shipmentId, desiredTag);
+      } catch (retryError) {
+        console.warn(
+          `[ShipStation Warning]: Failed to assign tag '${desiredTag}' to shipment ${shipmentId}:`,
+          retryError.message || tagError.message,
+        );
+        return null;
+      }
     }
   }
 
@@ -182,8 +249,6 @@ export const syncShipmentDivisionTag = async (
 };
 
 // --- HELPER: Build Writable ShipStation v2 Shipment Body ---
-// Note: `tags` is intentionally excluded because ShipStation API v2 treats `tags` as read-only
-// on PUT /v2/shipments/{shipment_id} and manages tags via /v2/shipments/{shipment_id}/tags/{tag_name}.
 const buildShipStationShipmentBody = ({
   order,
   displayId,
@@ -276,12 +341,198 @@ const buildShipStationShipmentBody = ({
 };
 
 // =====================================================================
-// SHARED HELPER: SYNC SHIPSTATION CANCELLATION -> COBRA ORDER
+// SHARED HELPER: TWO-WAY INBOUND SYNC (SHIPSTATION -> COBRA ORDER)
+// Syncs Shipped (label_purchased), Label Voided -> Pending, Delivered, Hold, and Cancelled
 // =====================================================================
 
-export const syncOrderCancellationFromShipStation = async (
+const extractLabelDetailsFromShipStation = async (order, liveShipment) => {
+  const pkgTracking = Array.isArray(liveShipment?.packages)
+    ? liveShipment.packages
+        .map((p) => p?.tracking_number || p?.trackingNumber)
+        .filter(Boolean)
+    : [];
+
+  const directTracking =
+    liveShipment?.tracking_number || liveShipment?.trackingNumber || "";
+
+  let trackingNumbers =
+    pkgTracking.length > 0
+      ? pkgTracking
+      : directTracking
+        ? [String(directTracking).trim()]
+        : [];
+
+  let labelId =
+    liveShipment?.label_id ||
+    liveShipment?.labelId ||
+    order.shipstationDetails?.labelId ||
+    null;
+
+  let shippingCost = Number(
+    liveShipment?.shipment_cost?.amount ??
+      liveShipment?.shipping_cost?.amount ??
+      0,
+  );
+
+  let shipDate = liveShipment?.ship_date || null;
+
+  if (trackingNumbers.length === 0 || !labelId || shippingCost <= 0) {
+    let labelObj = null;
+
+    const shipmentId =
+      liveShipment?.shipment_id ||
+      liveShipment?.shipmentId ||
+      order.shipstationDetails?.orderId;
+
+    if (shipmentId) {
+      try {
+        const byShipmentResp = await getLabelsByShipmentId(shipmentId);
+        const labelsList = Array.isArray(byShipmentResp?.labels)
+          ? byShipmentResp.labels
+          : [];
+        labelObj = labelsList.find((l) => l && l.voided !== true) || null;
+      } catch {
+        // Fallback below
+      }
+    }
+
+    if (!labelObj) {
+      const externalId =
+        liveShipment?.external_shipment_id ||
+        order.shipstationDetails?.externalShipmentId ||
+        order.orderNumber ||
+        order._id.toString();
+
+      try {
+        const labelResp = await getLabelByExternalId(externalId);
+        const candidate = Array.isArray(labelResp?.labels)
+          ? labelResp.labels.find((l) => l && l.voided !== true)
+          : labelResp;
+        if (candidate && candidate.voided !== true) {
+          labelObj = candidate;
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    if (labelObj) {
+      if (!labelId) {
+        labelId = labelObj.label_id || labelObj.labelId || null;
+      }
+      if (trackingNumbers.length === 0) {
+        const lblPkgTracking = Array.isArray(labelObj.packages)
+          ? labelObj.packages
+              .map((p) => p?.tracking_number || p?.trackingNumber)
+              .filter(Boolean)
+          : [];
+        const lblDirectTracking =
+          labelObj.tracking_number || labelObj.trackingNumber || "";
+
+        trackingNumbers =
+          lblPkgTracking.length > 0
+            ? lblPkgTracking
+            : lblDirectTracking
+              ? [String(lblDirectTracking).trim()]
+              : [];
+      }
+      if (shippingCost <= 0) {
+        shippingCost = Number(labelObj.shipment_cost?.amount ?? 0);
+      }
+      if (!shipDate && labelObj.ship_date) {
+        shipDate = labelObj.ship_date;
+      }
+    }
+  }
+
+  return {
+    labelId,
+    trackingNumbers: [...new Set(trackingNumbers.map((t) => String(t).trim()))],
+    shippingCost,
+    shipDate,
+  };
+};
+
+const applyLabelVoidedToCobraOrder = async (order, liveShipment) => {
+  const subtotalVal = Number(order.subtotal || 0);
+  const processingFeeVal = Number(
+    order.processingFees?.totalProcessingFee || 0,
+  );
+  const resetTotalAmount =
+    Math.round((subtotalVal + processingFeeVal) * 100) / 100;
+
+  const updatedOrder = await Order.findOneAndUpdate(
+    {
+      _id: order._id,
+      status: { $nin: ["Delivered", "Billed", "Cancelled"] },
+      $or: [
+        { status: "Shipped" },
+        { "shipstationDetails.orderStatus": "label_purchased" },
+        { "shipstationDetails.labelId": { $nin: [null, ""] } },
+      ],
+    },
+    {
+      $set: {
+        status: "Pending",
+        shippedAt: null,
+        "shippingDetails.trackingNumber": "",
+        "shippingDetails.shippingCost": 0,
+        "shipstationDetails.labelId": null,
+        "shipstationDetails.orderStatus": "pending",
+        totalAmount: resetTotalAmount,
+      },
+    },
+    { returnDocument: "after" },
+  );
+
+  if (!updatedOrder) {
+    return { synced: false, order, shipment: liveShipment };
+  }
+
+  try {
+    const shipmentTracker = await Shipment.findOne({ order: order._id });
+    if (shipmentTracker) {
+      shipmentTracker.isLabelPurchased = false;
+      shipmentTracker.currentStatus = "Label Voided";
+      shipmentTracker.shipStationLabelId = "";
+      shipmentTracker.statusHistory.push({
+        status: "Label Voided",
+        notes:
+          "Label voided in ShipStation; COBRA order status reverted to Pending.",
+      });
+      await shipmentTracker.save();
+    }
+  } catch (trackerErr) {
+    console.warn(
+      `[Shipment Tracker Warning] Failed to update tracker on ShipStation label void:`,
+      trackerErr.message,
+    );
+  }
+
+  order.status = updatedOrder.status;
+  order.shippedAt = null;
+  order.totalAmount = updatedOrder.totalAmount;
+  if (order.shippingDetails) {
+    order.shippingDetails.trackingNumber = "";
+    order.shippingDetails.shippingCost = 0;
+  }
+  if (order.shipstationDetails) {
+    order.shipstationDetails.labelId = null;
+    order.shipstationDetails.orderStatus = "pending";
+  }
+
+  return {
+    synced: true,
+    action: "label_voided",
+    order,
+    shipment: liveShipment,
+  };
+};
+
+export const syncOrderFromShipStation = async (
   order,
   prefetchedShipment = null,
+  { allowRemoteLookup = true, verifyLabelApi = true } = {},
 ) => {
   if (!order) return { synced: false, order };
 
@@ -289,18 +540,17 @@ export const syncOrderCancellationFromShipStation = async (
   const storedSsStatus = String(
     order.shipstationDetails?.orderStatus || "",
   ).toLowerCase();
+  const storedLabelId = order.shipstationDetails?.labelId || null;
 
-  // Skip if no linked ShipStation shipment, already synced as cancelled, or order is finalized/cancelled
-  if (
-    !shipmentId ||
-    storedSsStatus === "cancelled" ||
-    ["Cancelled", "Delivered", "Billed"].includes(order.status)
-  ) {
+  if (!shipmentId || ["Delivered", "Billed"].includes(order.status)) {
     return { synced: false, order };
   }
 
   let liveShipment = prefetchedShipment;
   if (!liveShipment) {
+    if (!allowRemoteLookup) {
+      return { synced: false, order };
+    }
     try {
       liveShipment = await getShipmentById(shipmentId);
     } catch (err) {
@@ -316,101 +566,377 @@ export const syncOrderCancellationFromShipStation = async (
     liveShipment?.shipment_status || liveShipment?.shipmentStatus || "",
   ).toLowerCase();
 
-  if (liveStatus !== "cancelled") {
+  if (!liveStatus) {
     return { synced: false, order, shipment: liveShipment };
   }
 
   const now = new Date();
 
-  // Atomic conditional update prevents duplicate cancellation / double inventory restock
-  // if getOrder and fetchShipmentById execute concurrently
-  const updatedOrder = await Order.findOneAndUpdate(
-    {
-      _id: order._id,
-      status: { $ne: "Cancelled" },
-      "shipstationDetails.orderStatus": { $ne: "cancelled" },
-    },
-    {
-      $set: {
-        status: "Cancelled",
-        cancelledAt: order.cancelledAt || now,
-        "shipstationDetails.orderStatus": "cancelled",
-        "shipstationDetails.labelId": null,
-      },
-    },
-    { new: true },
-  );
+  // 1. LABEL VOIDED ON SHIPSTATION -> REVERT COBRA TO "Pending"
+  const hadPurchasedLabelInCobra =
+    storedSsStatus === "label_purchased" || Boolean(storedLabelId);
 
-  if (!updatedOrder) {
-    return { synced: false, order, shipment: liveShipment };
+  if (liveStatus === "pending" && hadPurchasedLabelInCobra) {
+    return applyLabelVoidedToCobraOrder(order, liveShipment);
   }
 
-  // Restock inventory for the cancelled order
-  if (Array.isArray(order.items) && order.items.length > 0) {
-    const customerId = order.customer?._id || order.customer;
+  if (
+    verifyLabelApi &&
+    storedLabelId &&
+    (liveStatus === "label_purchased" || liveStatus === "processing")
+  ) {
     try {
-      await Promise.all(
-        order.items.map(async (item) => {
-          const restockQty = Number(item.quantity) || 1;
-          await Inventory.findOneAndUpdate(
-            {
-              $or: [{ sku: item.sku }, { corporateSku: item.sku }],
-              customer: customerId,
-            },
-            {
-              $inc: { available: restockQty },
-              $push: {
-                auditLedger: {
-                  event: "Order Cancellation Restock",
-                  referenceId: order.orderNumber,
-                  quantityDelta: restockQty,
+      const labelDoc = await getLabelById(storedLabelId);
+      if (labelDoc?.voided === true) {
+        return applyLabelVoidedToCobraOrder(order, liveShipment);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // 2. SHIPPED / LABEL PURCHASED ON SHIPSTATION -> SYNC TO COBRA "Shipped"
+  if (liveStatus === "label_purchased" || liveStatus === "shipped") {
+    const alreadySyncedShipped =
+      order.status === "Shipped" &&
+      storedSsStatus === "label_purchased" &&
+      Boolean(order.shippingDetails?.trackingNumber);
+
+    if (alreadySyncedShipped) {
+      return { synced: false, order, shipment: liveShipment };
+    }
+
+    const { labelId, trackingNumbers, shippingCost, shipDate } =
+      await extractLabelDetailsFromShipStation(order, liveShipment);
+
+    const finalTracking =
+      trackingNumbers.join(", ") ||
+      order.shippingDetails?.trackingNumber ||
+      "";
+    const finalShippingCost =
+      shippingCost > 0
+        ? shippingCost
+        : Number(order.shippingDetails?.shippingCost || 0);
+    const subtotalVal = Number(order.subtotal || 0);
+    const processingFeeVal = Number(
+      order.processingFees?.totalProcessingFee || 0,
+    );
+    const newTotalAmount =
+      Math.round((subtotalVal + processingFeeVal + finalShippingCost) * 100) /
+      100;
+
+    const shippedTimestamp =
+      order.shippedAt || (shipDate ? new Date(shipDate) : now);
+    const createdTimestamp = order.shipmentCreatedAt || shippedTimestamp;
+
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        status: { $nin: ["Delivered", "Billed", "Cancelled"] },
+        $or: [
+          { status: { $ne: "Shipped" } },
+          { "shipstationDetails.orderStatus": { $ne: "label_purchased" } },
+        ],
+      },
+      {
+        $set: {
+          status: "Shipped",
+          shipmentCreatedAt: createdTimestamp,
+          shippedAt: shippedTimestamp,
+          "shippingDetails.trackingNumber": finalTracking,
+          "shippingDetails.shippingCost": finalShippingCost,
+          "shipstationDetails.orderStatus": "label_purchased",
+          ...(labelId ? { "shipstationDetails.labelId": labelId } : {}),
+          totalAmount: newTotalAmount,
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    if (!updatedOrder) {
+      return { synced: false, order, shipment: liveShipment };
+    }
+
+    try {
+      const shipmentTracker = await Shipment.findOne({ order: order._id });
+      const trackingNote = finalTracking
+        ? ` (Tracking: ${finalTracking})`
+        : "";
+      if (shipmentTracker) {
+        shipmentTracker.isShipmentCreated = true;
+        shipmentTracker.isLabelPurchased = true;
+        shipmentTracker.currentStatus = "Label Purchased";
+        if (labelId) shipmentTracker.shipStationLabelId = labelId;
+        shipmentTracker.statusHistory.push({
+          status: "Label Purchased",
+          notes: `Label purchased in ShipStation; COBRA order status synced to Shipped.${trackingNote}`,
+        });
+        await shipmentTracker.save();
+      }
+    } catch (trackerErr) {
+      console.warn(
+        `[Shipment Tracker Warning] Failed to update tracker on ShipStation label purchase:`,
+        trackerErr.message,
+      );
+    }
+
+    order.status = updatedOrder.status;
+    order.shipmentCreatedAt = updatedOrder.shipmentCreatedAt;
+    order.shippedAt = updatedOrder.shippedAt;
+    order.totalAmount = updatedOrder.totalAmount;
+    if (order.shippingDetails) {
+      order.shippingDetails.trackingNumber = finalTracking;
+      order.shippingDetails.shippingCost = finalShippingCost;
+    }
+    if (order.shipstationDetails) {
+      order.shipstationDetails.orderStatus = "label_purchased";
+      if (labelId) order.shipstationDetails.labelId = labelId;
+    }
+
+    return {
+      synced: true,
+      action: "shipped",
+      order,
+      shipment: liveShipment,
+    };
+  }
+
+  // 3. DELIVERED ON SHIPSTATION -> SYNC TO COBRA "Delivered"
+  if (liveStatus === "delivered") {
+    if (order.status === "Delivered" || order.status === "Cancelled") {
+      return { synced: false, order, shipment: liveShipment };
+    }
+
+    const deliveredTimestamp = order.deliveredAt || now;
+    const shippedTimestamp = order.shippedAt || deliveredTimestamp;
+
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        status: { $nin: ["Delivered", "Billed", "Cancelled"] },
+      },
+      {
+        $set: {
+          status: "Delivered",
+          shippedAt: shippedTimestamp,
+          deliveredAt: deliveredTimestamp,
+          "shipstationDetails.orderStatus": "delivered",
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    if (!updatedOrder) {
+      return { synced: false, order, shipment: liveShipment };
+    }
+
+    try {
+      const shipmentTracker = await Shipment.findOne({ order: order._id });
+      if (shipmentTracker) {
+        shipmentTracker.currentStatus = "Delivered";
+        shipmentTracker.statusHistory.push({
+          status: "Delivered",
+          notes: "Shipment marked Delivered in ShipStation; COBRA order synced.",
+        });
+        await shipmentTracker.save();
+      }
+    } catch (trackerErr) {
+      console.warn(
+        `[Shipment Tracker Warning] Failed to update tracker on delivery:`,
+        trackerErr.message,
+      );
+    }
+
+    order.status = updatedOrder.status;
+    order.shippedAt = updatedOrder.shippedAt;
+    order.deliveredAt = updatedOrder.deliveredAt;
+    if (order.shipstationDetails) {
+      order.shipstationDetails.orderStatus = "delivered";
+    }
+
+    return {
+      synced: true,
+      action: "delivered",
+      order,
+      shipment: liveShipment,
+    };
+  }
+
+  // 4. ON HOLD ON SHIPSTATION -> SYNC TO COBRA "Hold"
+  if (liveStatus === "on_hold") {
+    if (!["New", "Pending", "Picked"].includes(order.status)) {
+      return { synced: false, order, shipment: liveShipment };
+    }
+
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        status: { $in: ["New", "Pending", "Picked"] },
+      },
+      {
+        $set: {
+          status: "Hold",
+          "shipstationDetails.orderStatus": "on_hold",
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    if (!updatedOrder) {
+      return { synced: false, order, shipment: liveShipment };
+    }
+
+    order.status = updatedOrder.status;
+    if (order.shipstationDetails) {
+      order.shipstationDetails.orderStatus = "on_hold";
+    }
+
+    return {
+      synced: true,
+      action: "hold",
+      order,
+      shipment: liveShipment,
+    };
+  }
+
+  // 5. RELEASED FROM HOLD ON SHIPSTATION ("pending") -> RESTORE COBRA FROM "Hold"
+  if (
+    liveStatus === "pending" &&
+    order.status === "Hold" &&
+    storedSsStatus === "on_hold"
+  ) {
+    const restoredStatus = order.shipmentCreatedAt ? "Picked" : "New";
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        status: "Hold",
+      },
+      {
+        $set: {
+          status: restoredStatus,
+          "shipstationDetails.orderStatus": "pending",
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    if (!updatedOrder) {
+      return { synced: false, order, shipment: liveShipment };
+    }
+
+    order.status = updatedOrder.status;
+    if (order.shipstationDetails) {
+      order.shipstationDetails.orderStatus = "pending";
+    }
+
+    return {
+      synced: true,
+      action: "unhold",
+      order,
+      shipment: liveShipment,
+    };
+  }
+
+  // 6. CANCELLED ON SHIPSTATION -> SYNC TO COBRA "Cancelled"
+  if (
+    liveStatus === "cancelled" &&
+    order.status !== "Cancelled" &&
+    !(order.status === "Picked" && storedSsStatus === "cancelled")
+  ) {
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        status: { $ne: "Cancelled" },
+        "shipstationDetails.orderStatus": { $ne: "cancelled" },
+      },
+      {
+        $set: {
+          status: "Cancelled",
+          cancelledAt: order.cancelledAt || now,
+          "shipstationDetails.orderStatus": "cancelled",
+          "shipstationDetails.labelId": null,
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    if (!updatedOrder) {
+      return { synced: false, order, shipment: liveShipment };
+    }
+
+    if (Array.isArray(order.items) && order.items.length > 0) {
+      const customerId = order.customer?._id || order.customer;
+      try {
+        await Promise.all(
+          order.items.map(async (item) => {
+            const restockQty = Number(item.quantity) || 1;
+            await Inventory.findOneAndUpdate(
+              {
+                $or: [{ sku: item.sku }, { corporateSku: item.sku }],
+                customer: customerId,
+              },
+              {
+                $inc: { available: restockQty },
+                $push: {
+                  auditLedger: {
+                    event: "Order Cancellation Restock",
+                    referenceId: order.orderNumber,
+                    quantityDelta: restockQty,
+                  },
                 },
               },
-            },
-            { new: true, runValidators: true },
-          );
-        }),
-      );
-    } catch (invError) {
-      console.error(
-        `[Inventory Sync Warning] Failed to restock on ShipStation cancellation:`,
-        invError.message,
+              { returnDocument: "after", runValidators: true },
+            );
+          }),
+        );
+      } catch (invError) {
+        console.error(
+          `[Inventory Sync Warning] Failed to restock on ShipStation cancellation:`,
+          invError.message,
+        );
+      }
+    }
+
+    try {
+      const shipmentTracker = await Shipment.findOne({ order: order._id });
+      if (shipmentTracker) {
+        shipmentTracker.isShipmentCreated = false;
+        shipmentTracker.isLabelPurchased = false;
+        shipmentTracker.currentStatus = "Shipment Cancelled";
+        shipmentTracker.shipStationLabelId = "";
+        shipmentTracker.statusHistory.push({
+          status: "Shipment Cancelled",
+          notes:
+            "Shipment cancelled in ShipStation; COBRA order status synced to Cancelled.",
+        });
+        await shipmentTracker.save();
+      }
+    } catch (trackerErr) {
+      console.warn(
+        `[Shipment Tracker Warning] Failed to update tracker on ShipStation cancellation:`,
+        trackerErr.message,
       );
     }
-  }
 
-  // Update Shipment tracker record
-  try {
-    const shipmentTracker = await Shipment.findOne({ order: order._id });
-    if (shipmentTracker) {
-      shipmentTracker.isShipmentCreated = false;
-      shipmentTracker.isLabelPurchased = false;
-      shipmentTracker.currentStatus = "Shipment Cancelled";
-      shipmentTracker.shipStationLabelId = "";
-      shipmentTracker.statusHistory.push({
-        status: "Shipment Cancelled",
-        notes:
-          "Shipment cancelled in ShipStation; COBRA order status synced to Cancelled.",
-      });
-      await shipmentTracker.save();
+    order.status = updatedOrder.status;
+    order.cancelledAt = updatedOrder.cancelledAt;
+    if (order.shipstationDetails) {
+      order.shipstationDetails.orderStatus = "cancelled";
+      order.shipstationDetails.labelId = null;
     }
-  } catch (trackerErr) {
-    console.warn(
-      `[Shipment Tracker Warning] Failed to update tracker on ShipStation cancellation:`,
-      trackerErr.message,
-    );
+
+    return {
+      synced: true,
+      action: "cancelled",
+      order,
+      shipment: liveShipment,
+    };
   }
 
-  // Reflect updated fields on the passed-in Mongoose document (preserves populated refs)
-  order.status = updatedOrder.status;
-  order.cancelledAt = updatedOrder.cancelledAt;
-  if (order.shipstationDetails) {
-    order.shipstationDetails.orderStatus = "cancelled";
-    order.shipstationDetails.labelId = null;
-  }
-
-  return { synced: true, order, shipment: liveShipment };
+  return { synced: false, order, shipment: liveShipment };
 };
+
+export const syncOrderCancellationFromShipStation = syncOrderFromShipStation;
 
 // =====================================================================
 // CENTRALIZED CORE LOGIC FOR CREATING / UPDATING / REACTIVATING SHIPMENTS
@@ -456,7 +982,6 @@ export const executeShipmentCreation = async (
     frontendPackages,
   });
 
-  // Check live status & existing tags if a ShipStation shipment ID is already linked to this order
   const existingShipmentId = order.shipstationDetails?.orderId || null;
   let existingLiveShipment = null;
   let existingLiveStatus = String(
@@ -479,6 +1004,12 @@ export const executeShipmentCreation = async (
     }
   }
 
+  if (existingLiveStatus === "label_purchased") {
+    throw new Error(
+      "Cannot update a ShipStation shipment after a shipping label has already been purchased.",
+    );
+  }
+
   const isRecreatingCancelled = existingLiveStatus === "cancelled";
   const isUpdatingPending =
     Boolean(existingShipmentId) && existingLiveStatus === "pending";
@@ -487,20 +1018,28 @@ export const executeShipmentCreation = async (
   let wasUpdatedInPlace = false;
   let finalExternalShipmentId = displayId;
 
-  // Case A: Updating an existing active pending shipment in place
   if (isUpdatingPending) {
-    const updated = await updateShipment(existingShipmentId, baseShipmentBody);
+    const { create_sales_order, ...writableUpdateBody } = baseShipmentBody;
+    const updatePayload = {
+      ...writableUpdateBody,
+      external_shipment_id:
+        existingLiveShipment?.external_shipment_id ||
+        order.shipstationDetails?.externalShipmentId ||
+        displayId,
+      ...(existingLiveShipment?.shipment_number
+        ? { shipment_number: existingLiveShipment.shipment_number }
+        : {}),
+    };
+
+    const updated = await updateShipment(existingShipmentId, updatePayload);
     if (updated && (updated.shipment_id || updated.shipmentId)) {
       processedShipment = updated;
       wasUpdatedInPlace = true;
       finalExternalShipmentId =
-        updated.external_shipment_id || displayId;
+        updated.external_shipment_id || updatePayload.external_shipment_id;
     }
   }
 
-  // Case B: Existing shipment is cancelled on ShipStation while COBRA is Picked:
-  // 1. Try restoring and updating the existing shipment in place.
-  // 2. If ShipStation keeps it cancelled or rejects the update, fall back to creating a fresh pending shipment.
   if (!processedShipment && existingShipmentId && isRecreatingCancelled) {
     try {
       try {
@@ -512,7 +1051,11 @@ export const executeShipmentCreation = async (
         );
       }
 
-      const updated = await updateShipment(existingShipmentId, baseShipmentBody);
+      const { create_sales_order, ...writableUpdateBody } = baseShipmentBody;
+      const updated = await updateShipment(
+        existingShipmentId,
+        writableUpdateBody,
+      );
       const updatedStatus = String(
         updated?.shipment_status || updated?.shipmentStatus || "",
       ).toLowerCase();
@@ -520,8 +1063,7 @@ export const executeShipmentCreation = async (
       if (updated && updatedStatus && updatedStatus !== "cancelled") {
         processedShipment = updated;
         wasUpdatedInPlace = true;
-        finalExternalShipmentId =
-          updated.external_shipment_id || displayId;
+        finalExternalShipmentId = updated.external_shipment_id || displayId;
       }
     } catch (updateErr) {
       console.warn(
@@ -530,9 +1072,7 @@ export const executeShipmentCreation = async (
     }
   }
 
-  // Case C: Standard creation OR fallback creation if ShipStation refuses to un-cancel in place
   if (!processedShipment) {
-    // Strip any previous -Rxxxx suffix so repeated recreations never chain suffixes
     const baseOrderNumber = displayId.replace(/-R\d+$/, "");
     finalExternalShipmentId = isRecreatingCancelled
       ? `${baseOrderNumber}-R${Date.now().toString().slice(-4)}`
@@ -576,9 +1116,6 @@ export const executeShipmentCreation = async (
   const resolvedExternalId =
     processedShipment.external_shipment_id || finalExternalShipmentId;
 
-  // ==========================================
-  // SHIPSTATION INTEGRATION: Sync Division Tag (Create & Update)
-  // ==========================================
   const existingTags = wasUpdatedInPlace
     ? processedShipment.tags || existingLiveShipment?.tags || []
     : processedShipment.tags || [];
@@ -589,7 +1126,6 @@ export const executeShipmentCreation = async (
     existingTags,
   );
 
-  // Sync COBRA orderNumber with the newly recreated ShipStation Order #
   const previousOrderNumber = order.orderNumber;
   if (
     !wasUpdatedInPlace &&
@@ -600,16 +1136,16 @@ export const executeShipmentCreation = async (
     order.orderNumber = resolvedExternalId;
   }
 
-  // Update local Order model states
+  order.shippingDetails.carrierId = carrier._id;
   order.shippingDetails.carrierType = finalCarrierType;
   order.shippingDetails.serviceCode = finalServiceCode;
+  order.shippingDetails.shipStationId = carrier.shipStationId || "";
 
   if (isRecreatingCancelled) {
     order.shippingDetails.trackingNumber = "";
     order.cancelledAt = null;
   }
 
-  // Update internal metrics & fees payload
   if (extraDetails.cartoons !== undefined)
     order.shippingDetails.cartoons = extraDetails.cartoons;
   if (extraDetails.pallets !== undefined)
@@ -632,10 +1168,15 @@ export const executeShipmentCreation = async (
     }));
   }
 
+  const preservedOrderKey =
+    wasUpdatedInPlace && order.shipstationDetails?.orderKey
+      ? order.shipstationDetails.orderKey
+      : resolvedExternalId || processedShipment.shipmentId || "";
+
   order.shipstationDetails = {
     orderId: resolvedShipmentId,
     labelId: null,
-    orderKey: resolvedExternalId || processedShipment.shipmentId || "",
+    orderKey: preservedOrderKey,
     orderStatus:
       processedShipment.shipment_status ||
       processedShipment.shipmentStatus ||
@@ -648,8 +1189,8 @@ export const executeShipmentCreation = async (
   }
 
   await order.save();
+  lastBatchSyncAt = 0;
 
-  // Create or update the Shipment Tracker model
   const tagNoteSuffix = appliedDivisionTag ? ` [Tag: ${appliedDivisionTag}]` : "";
   const historyNote = isUpdatingPending
     ? `Updated existing pending ShipStation shipment.${tagNoteSuffix}`
@@ -667,12 +1208,7 @@ export const executeShipmentCreation = async (
       currentStatus: "Shipment Created",
       isShipmentCreated: true,
       isLabelPurchased: false,
-      statusHistory: [
-        {
-          status: "Shipment Created",
-          notes: historyNote,
-        },
-      ],
+      statusHistory: [{ status: "Shipment Created", notes: historyNote }],
     });
   } else {
     shipmentTracker.isShipmentCreated = true;
@@ -699,7 +1235,7 @@ export const executeShipmentCreation = async (
 
 export const fetchWarehouses = catchAsync(async (req, res, next) => {
   try {
-    const warehouses = await getWarehouses();
+    const warehouses = await getWarehouses({ force: req.query.force === "true" });
     res.status(200).json({
       status: "success",
       results: warehouses?.length || 0,
@@ -712,8 +1248,8 @@ export const fetchWarehouses = catchAsync(async (req, res, next) => {
 
 export const fetchCarriers = catchAsync(async (req, res, next) => {
   try {
-    const carriers = await getCarriers();
-    const filteredCarriers = await carriers?.carriers?.map((carrier) => ({
+    const carriers = await getCarriers({ force: req.query.force === "true" });
+    const filteredCarriers = (carriers?.carriers || []).map((carrier) => ({
       code: carrier.carrier_code,
       id: carrier.carrier_id,
       accountNumber: carrier.account_number,
@@ -731,7 +1267,7 @@ export const fetchCarriers = catchAsync(async (req, res, next) => {
     }));
     res.status(200).json({
       status: "success",
-      results: filteredCarriers?.length || 0,
+      results: filteredCarriers.length,
       data: filteredCarriers,
     });
   } catch (error) {
@@ -744,14 +1280,15 @@ export const fetchCarrierPackages = catchAsync(async (req, res, next) => {
   if (!carrierId) return next(new AppError("Carrier ID is required.", 400));
 
   try {
-    const packages = await getCarrierPackages(carrierId);
+    const packages = await getCarrierPackages(carrierId, {
+      force: req.query.force === "true",
+    });
     res.status(200).json({ status: "success", data: packages });
   } catch (error) {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
   }
 });
 
-// --- Fetch Rate Shoppers ---
 export const fetchRateShoppers = catchAsync(async (req, res, next) => {
   try {
     const response = await getRateShoppers(req.query);
@@ -776,7 +1313,9 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
   try {
     const order = await Order.findOne({
       "shipstationDetails.orderId": shipmentId,
-    });
+    })
+      .select("division")
+      .lean();
     if (!order)
       return next(
         new AppError(
@@ -788,17 +1327,16 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
     const configuredCarriers = await Carrier.find({
       division: order.division,
       isActive: true,
-    });
+    })
+      .select("shipStationId")
+      .lean();
     rateOptions.carrier_ids = configuredCarriers
       .map((c) => c.shipStationId)
       .filter(Boolean);
 
     const response = await getRatesWithShipmentId(shipmentId, rateOptions);
-
-    // Target nested rate list
     const rawRates = response?.rate_response?.rates || [];
 
-    // Normalize into clean UI objects
     const normalizedRates = rawRates.map((r) => ({
       rateId: r.rate_id,
       serviceCode: r.service_code,
@@ -840,7 +1378,7 @@ export const fetchLiveRates = catchAsync(async (req, res, next) => {
     carrierType: carrierCode,
     division: divisionId,
     isActive: true,
-  });
+  }).lean();
   if (!carrier)
     return next(
       new AppError(
@@ -888,7 +1426,7 @@ export const fetchLiveRates = catchAsync(async (req, res, next) => {
     }));
     res.status(200).json({
       status: "success",
-      results: normalizedRates?.length || 0,
+      results: normalizedRates.length,
       data: { rates: normalizedRates },
     });
   } catch (error) {
@@ -912,68 +1450,71 @@ export const getCheckoutRates = catchAsync(async (req, res, next) => {
   const configuredCarriers = await Carrier.find({
     division: divisionId,
     isActive: true,
-  });
+  }).lean();
   if (!configuredCarriers || configuredCarriers.length === 0) {
     return res.status(200).json({ status: "success", data: { rates: [] } });
   }
 
-  let unifiedRates = [];
+  const unifiedRates = [];
 
   try {
-    const rateRequests = configuredCarriers.map(async (carrier) => {
-      const ratePayload = {
-        shipment: {
-          validate_address: "no_validation",
-          ship_to: {
-            name: address.firstName
-              ? `${address.firstName} ${address.lastName}`.trim()
-              : "Customer",
-            phone: address.contactPhone || "",
-            email: address.contactEmail || "",
-            company_name: "",
-            address_line1: address.street1 || address.street || "123 Main St",
-            address_line2: address.street2 || "",
-            city_locality: address.city,
-            state_province: address.state,
-            postal_code: address.zipCode || address.zip,
-            country_code: normalizeCountry(address.country),
-            address_residential_indicator: "yes",
+    await Promise.all(
+      configuredCarriers.map(async (carrier) => {
+        const ratePayload = {
+          shipment: {
+            validate_address: "no_validation",
+            ship_to: {
+              name: address.firstName
+                ? `${address.firstName} ${address.lastName}`.trim()
+                : "Customer",
+              phone: address.contactPhone || "",
+              email: address.contactEmail || "",
+              company_name: "",
+              address_line1: address.street1 || address.street || "123 Main St",
+              address_line2: address.street2 || "",
+              city_locality: address.city,
+              state_province: address.state,
+              postal_code: address.zipCode || address.zip,
+              country_code: normalizeCountry(address.country),
+              address_residential_indicator: "yes",
+            },
+            ship_from: getMIKROShipFrom(),
+            packages: mapPackages([], totalWeightInOunces),
           },
-          ship_from: getMIKROShipFrom(),
-          packages: mapPackages([], totalWeightInOunces),
-        },
-        rate_options: { carrier_ids: [carrier.shipStationId] },
-      };
+          rate_options: { carrier_ids: [carrier.shipStationId] },
+        };
 
-      try {
-        const response = await getRates(ratePayload);
-        const ssRates = response?.rate_response?.rates || [];
-        if (!ssRates || ssRates.length === 0) return;
+        try {
+          const response = await getRates(ratePayload);
+          const ssRates = response?.rate_response?.rates || [];
+          if (ssRates.length === 0) return;
 
-        const enabledServiceCodes = carrier.enabledServices
-          .filter((s) => s.isActive)
-          .map((s) => s.serviceCode);
-        ssRates.forEach((rate) => {
-          if (enabledServiceCodes.includes(rate.service_code)) {
-            unifiedRates.push({
-              code: rate.service_code,
-              name: rate.service_type || rate.service_code,
-              carrierCode: carrier.carrierType,
-              carrierId: carrier._id,
-              cost: rate.shipping_amount?.amount || 0,
-              transitDays: rate.delivery_days || null,
-            });
-          }
-        });
-      } catch (carrierErr) {
-        console.error(
-          `[Rate Fetching] Failed to fetch rates for ${carrier.carrierType}:`,
-          carrierErr.message,
-        );
-      }
-    });
+          const enabledServiceCodes = new Set(
+            (carrier.enabledServices || [])
+              .filter((s) => s.isActive)
+              .map((s) => s.serviceCode),
+          );
+          ssRates.forEach((rate) => {
+            if (enabledServiceCodes.has(rate.service_code)) {
+              unifiedRates.push({
+                code: rate.service_code,
+                name: rate.service_type || rate.service_code,
+                carrierCode: carrier.carrierType,
+                carrierId: carrier._id,
+                cost: rate.shipping_amount?.amount || 0,
+                transitDays: rate.delivery_days || null,
+              });
+            }
+          });
+        } catch (carrierErr) {
+          console.error(
+            `[Rate Fetching] Failed to fetch rates for ${carrier.carrierType}:`,
+            carrierErr.message,
+          );
+        }
+      }),
+    );
 
-    await Promise.all(rateRequests);
     unifiedRates.sort((a, b) => a.cost - b.cost);
 
     res.status(200).json({
@@ -1008,7 +1549,6 @@ export const createOrderShipment = catchAsync(async (req, res, next) => {
   const order = await Order.findById(orderId).populate("division customer");
   if (!order) return next(new AppError("Order not found in database.", 404));
 
-  // --- STRICT STATUS ENFORCEMENT ---
   if (order.status !== "Picked") {
     return next(
       new AppError(
@@ -1056,9 +1596,26 @@ export const updateOrderShipment = catchAsync(async (req, res, next) => {
   const order = await Order.findById(orderId).populate("division customer");
   if (!order) return next(new AppError("Order not found in database.", 404));
 
-  if (order.status !== "Picked") {
+  if (["Cancelled", "Shipped", "Delivered", "Billed"].includes(order.status)) {
     return next(
-      new AppError('Order status must be "Picked" to update the shipment.', 400),
+      new AppError(
+        `Cannot update ShipStation shipment when order status is "${order.status}".`,
+        400,
+      ),
+    );
+  }
+
+  const hasExistingShipment = Boolean(order.shipstationDetails?.orderId);
+  const isStoredCancelled =
+    String(order.shipstationDetails?.orderStatus || "").toLowerCase() ===
+    "cancelled";
+
+  if (order.status !== "Picked" && (!hasExistingShipment || isStoredCancelled)) {
+    return next(
+      new AppError(
+        'Order status must be "Picked" to create or recreate the shipment.',
+        400,
+      ),
     );
   }
 
@@ -1075,7 +1632,7 @@ export const updateOrderShipment = catchAsync(async (req, res, next) => {
     res.status(200).json({
       status: "success",
       message: result.wasUpdatedInPlace
-        ? "Existing ShipStation shipment updated and set to pending."
+        ? "Existing ShipStation shipment updated."
         : `Shipment recreated as ${result.order.orderNumber} in ShipStation.`,
       data: result,
     });
@@ -1109,7 +1666,6 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
       new AppError("Shipping carrier and service code must be selected.", 400),
     );
 
-  // 1. EXTRACT EXISTING SHIPMENT ID (Prevents Duplication)
   const shipmentId = order.shipstationDetails?.orderId;
   if (!shipmentId)
     return next(
@@ -1124,10 +1680,8 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     );
   }
 
-  // Ensure the division tag is applied on ShipStation before purchasing the label
   await syncShipmentDivisionTag(shipmentId, order);
 
-  // 2. SHIPSTATION LABEL PAYLOAD
   const labelPayload = {
     carrier_id: finalCarrierType,
     service_code: finalServiceCode,
@@ -1144,7 +1698,6 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
   };
 
   try {
-    // Generates the label directly on the existing Shipment ID
     const labelResponse = await createLabelForShipment(
       shipmentId,
       labelPayload,
@@ -1158,7 +1711,6 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
       return next(new AppError(`ShipStation Error: ${errorMsg}`, 400));
     }
 
-    // Extract all tracking numbers & per-package weights (supports multi-box ShipStation labels)
     const ssLabelPackages = Array.isArray(labelResponse.packages)
       ? labelResponse.packages
       : [];
@@ -1210,14 +1762,12 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     order.shippingDetails.trackingNumber = allTrackingNumbers.join(", ");
     order.shippingDetails.shippingCost = resolvedShippingCost;
 
-    // Update internal metrics payload
     if (cartoons !== undefined) order.shippingDetails.cartoons = cartoons;
     if (pallets !== undefined) order.shippingDetails.pallets = pallets;
     if (totalBoxes !== undefined) order.shippingDetails.totalBoxes = totalBoxes;
     if (totalWeightOunces !== undefined)
       order.shippingDetails.totalWeightOunces = totalWeightOunces;
 
-    // Sync frontend processing fees explicitly
     if (processingFees) order.processingFees = processingFees;
 
     if (packages && packages.length > 0) {
@@ -1240,7 +1790,6 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
       order.shippedAt = new Date();
     }
 
-    // Include subtotal + processing fees + shipping cost cleanly
     const subtotalVal = Number(order.subtotal || 0);
     const processingFeeVal = Number(
       order.processingFees?.totalProcessingFee || 0,
@@ -1279,7 +1828,6 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
       });
     }
 
-    // 3. NETSUITE SYNC: Transform order into Shipped Item Fulfillment with tracking
     let netSuiteSync = {
       attempted: false,
       synced: false,
@@ -1347,6 +1895,7 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     }
 
     await shipmentTracker.save();
+    lastBatchSyncAt = 0;
 
     let labelData = labelResponse.label_data || labelResponse.labelData;
     let labelUrl =
@@ -1355,7 +1904,6 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
       labelResponse.download_url ||
       labelResponse.label_url;
 
-    // 4. SECURE PROXY: Intercept authenticated API links to bypass frontend 404s
     if (!labelData && labelUrl && labelUrl.includes("api.shipstation.com")) {
       const proxyBase64 = await fetchLabelBufferAsBase64(labelUrl);
       if (proxyBase64) {
@@ -1383,7 +1931,9 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
 export const downloadOrderLabel = catchAsync(async (req, res, next) => {
   const { orderId } = req.params;
 
-  const order = await Order.findById(orderId);
+  const order = await Order.findById(orderId)
+    .select("orderNumber shipstationDetails")
+    .lean();
   if (!order) return next(new AppError("Order not found", 400));
 
   const externalId =
@@ -1400,7 +1950,6 @@ export const downloadOrderLabel = catchAsync(async (req, res, next) => {
       labelResponse?.download_url;
     let labelData = labelResponse?.label_data || labelResponse?.labelData;
 
-    // SECURE PROXY: Intercept authenticated API links to bypass frontend 404s
     if (!labelData && pdfUrl && pdfUrl.includes("api.shipstation.com")) {
       const proxyBase64 = await fetchLabelBufferAsBase64(pdfUrl);
       if (proxyBase64) {
@@ -1441,10 +1990,17 @@ export const voidOrderLabel = catchAsync(async (req, res, next) => {
   try {
     await voidLabel(labelId);
 
+    const subtotalVal = Number(order.subtotal || 0);
+    const processingFeeVal = Number(
+      order.processingFees?.totalProcessingFee || 0,
+    );
+
     order.status = "Pending";
     order.shippingDetails.trackingNumber = "";
     order.shippingDetails.shippingCost = 0;
     order.shippedAt = null;
+    order.totalAmount =
+      Math.round((subtotalVal + processingFeeVal) * 100) / 100;
 
     order.shipstationDetails.labelId = null;
     order.shipstationDetails.orderStatus = "pending";
@@ -1461,6 +2017,8 @@ export const voidOrderLabel = catchAsync(async (req, res, next) => {
       });
       await shipmentTracker.save();
     }
+
+    lastBatchSyncAt = 0;
 
     res.status(200).json({
       status: "success",
@@ -1521,7 +2079,7 @@ export const cancelOrderShipment = catchAsync(async (req, res, next) => {
                   },
                 },
               },
-              { new: true, runValidators: true },
+              { returnDocument: "after", runValidators: true },
             );
           }),
         );
@@ -1547,6 +2105,8 @@ export const cancelOrderShipment = catchAsync(async (req, res, next) => {
       await shipmentTracker.save();
     }
 
+    lastBatchSyncAt = 0;
+
     res.status(200).json({
       status: "success",
       message: "Shipment cancelled in ShipStation and order marked as Cancelled.",
@@ -1559,10 +2119,11 @@ export const cancelOrderShipment = catchAsync(async (req, res, next) => {
   }
 });
 
-// --- Fetch Freight Provider Accounts ---
 export const fetchFreightProviders = catchAsync(async (req, res, next) => {
   try {
-    const response = await getFreightProviders();
+    const response = await getFreightProviders({
+      force: req.query.force === "true",
+    });
     const providers = response?.freight_provider_accounts || [];
 
     res.status(200).json({
@@ -1581,27 +2142,48 @@ export const fetchShipmentById = catchAsync(async (req, res, next) => {
 
   try {
     const shipment = await getShipmentById(shipmentId);
-    const liveStatus = String(
-      shipment?.shipment_status || shipment?.shipmentStatus || "",
-    ).toLowerCase();
 
-    let syncedCancellation = false;
+    let synced = false;
+    let syncedAction = null;
     let syncedOrder = null;
+    let appliedDivisionTag = null;
 
-    // If cancelled on ShipStation, automatically sync the linked COBRA order to Cancelled
-    if (liveStatus === "cancelled") {
-      const linkedOrder = await Order.findOne({
-        "shipstationDetails.orderId": shipmentId,
+    const linkedOrder = await Order.findOne({
+      "shipstationDetails.orderId": shipmentId,
+    }).populate("division", "divisionName divisionCode tagName");
+
+    if (linkedOrder) {
+      const syncResult = await syncOrderFromShipStation(linkedOrder, shipment, {
+        allowRemoteLookup: true,
+        verifyLabelApi: true,
       });
+      synced = syncResult.synced;
+      syncedAction = syncResult.action || null;
+      if (syncResult.synced) {
+        syncedOrder = syncResult.order;
+        lastBatchSyncAt = 0;
+      }
 
-      if (linkedOrder) {
-        const syncResult = await syncOrderCancellationFromShipStation(
+      if (
+        linkedOrder.orderSource === "WOOCOMMERCE" &&
+        linkedOrder.status !== "Cancelled"
+      ) {
+        appliedDivisionTag = await syncShipmentDivisionTag(
+          shipmentId,
           linkedOrder,
-          shipment,
+          shipment?.tags || [],
         );
-        syncedCancellation = syncResult.synced;
-        if (syncResult.synced) {
-          syncedOrder = syncResult.order;
+
+        if (appliedDivisionTag && shipment) {
+          const currentTags = Array.isArray(shipment.tags) ? shipment.tags : [];
+          const hasTag = currentTags.some(
+            (t) =>
+              String(typeof t === "string" ? t : t?.name || "").toLowerCase() ===
+              appliedDivisionTag.toLowerCase(),
+          );
+          if (!hasTag) {
+            shipment.tags = [...currentTags, { name: appliedDivisionTag }];
+          }
         }
       }
     }
@@ -1610,13 +2192,132 @@ export const fetchShipmentById = catchAsync(async (req, res, next) => {
       status: "success",
       data: {
         shipment,
-        syncedCancellation,
+        synced,
+        syncedAction,
+        syncedCancellation: synced && syncedAction === "cancelled",
+        appliedDivisionTag,
         ...(syncedOrder ? { order: syncedOrder } : {}),
       },
     });
   } catch (error) {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
   }
+});
+
+// Fast single-request batch sync (cooldown-protected + deduplicated + bounded concurrency)
+export const syncActiveShipStationOrders = catchAsync(async (req, res, next) => {
+  const force =
+    req.query?.force === "true" ||
+    req.body?.force === true ||
+    req.body?.force === "true";
+
+  if (
+    !force &&
+    lastBatchSyncResult &&
+    Date.now() - lastBatchSyncAt < BATCH_SYNC_COOLDOWN_MS
+  ) {
+    return res.status(200).json({
+      status: "success",
+      data: { ...lastBatchSyncResult, cached: true },
+    });
+  }
+
+  if (force) {
+    clearShipStationServiceCache("shipments:");
+  }
+
+  if (!activeBatchSyncPromise) {
+    activeBatchSyncPromise = (async () => {
+      const openOrders = await Order.find({
+        "shipstationDetails.orderId": { $exists: true, $nin: [null, ""] },
+        status: { $nin: ["Delivered", "Billed", "Cancelled"] },
+      })
+        .select(
+          "_id orderNumber status subtotal processingFees shippingDetails shipstationDetails items customer shipmentCreatedAt shippedAt deliveredAt cancelledAt",
+        )
+        .sort("-createdAt")
+        .limit(100);
+
+      if (openOrders.length === 0) {
+        return { checked: 0, syncedCount: 0, updatedOrders: [] };
+      }
+
+      const recentMap = new Map();
+      try {
+        const recentResp = await getShipments(
+          {
+            page_size: 200,
+            sort_by: "modified_at",
+            sort_dir: "desc",
+          },
+          { force },
+        );
+        const list = Array.isArray(recentResp?.shipments)
+          ? recentResp.shipments
+          : [];
+        list.forEach((sh) => {
+          const sid = sh?.shipment_id || sh?.shipmentId;
+          if (sid) recentMap.set(String(sid), sh);
+        });
+      } catch (batchErr) {
+        console.warn("[ShipStation Batch Sync] Failed:", batchErr.message);
+        return { checked: openOrders.length, syncedCount: 0, updatedOrders: [] };
+      }
+
+      const candidates = openOrders
+        .map((order) => {
+          const ssId = String(order.shipstationDetails?.orderId || "");
+          const prefetched = recentMap.get(ssId);
+          return prefetched ? { order, prefetched } : null;
+        })
+        .filter(Boolean);
+
+      const updatedOrders = [];
+
+      await runWithConcurrency(candidates, 4, async ({ order, prefetched }) => {
+        try {
+          const result = await syncOrderFromShipStation(order, prefetched, {
+            allowRemoteLookup: false,
+            verifyLabelApi: false,
+          });
+          if (result.synced) {
+            updatedOrders.push({
+              orderId: order._id,
+              orderNumber: order.orderNumber,
+              status: order.status,
+              action: result.action,
+            });
+          }
+        } catch (err) {
+          console.warn(
+            `[ShipStation Sync Warning] Order ${order.orderNumber}:`,
+            err.message,
+          );
+        }
+      });
+
+      return {
+        checked: openOrders.length,
+        syncedCount: updatedOrders.length,
+        updatedOrders,
+      };
+    })()
+      .then((data) => {
+        lastBatchSyncResult = data;
+        lastBatchSyncAt = Date.now();
+        return data;
+      })
+      .finally(() => {
+        activeBatchSyncPromise = null;
+      });
+  }
+
+  const syncData = await activeBatchSyncPromise;
+
+  res.status(200).json({
+    status: "success",
+    data: syncData,
+  });
 });
 
 export const THOMAS_DAMBO_WOO_STORE_ID = process.env.THOMAS_DAMBO_WOO_STORE_ID;
@@ -1629,16 +2330,54 @@ export const fetchShipmentsByStore = catchAsync(async (req, res, next) => {
     return next(new AppError("Store ID is required.", 400));
   }
 
+  const useSlimPayload = req.query.slim === "true";
+
   try {
     const result = await getShipmentsByStoreId(storeId, req.query);
 
+    const shipmentIds = result.shipments
+      .map((s) => s?.shipment_id || s?.shipmentId)
+      .filter(Boolean);
+
+    if (shipmentIds.length > 0) {
+      const linkedOrders = await Order.find({
+        "shipstationDetails.orderId": { $in: shipmentIds },
+        status: { $nin: ["Delivered", "Billed", "Cancelled"] },
+      }).select(
+        "_id orderNumber status subtotal processingFees shippingDetails shipstationDetails items customer shipmentCreatedAt shippedAt deliveredAt cancelledAt",
+      );
+
+      if (linkedOrders.length > 0) {
+        const shipmentById = new Map(
+          result.shipments.map((s) => [
+            String(s.shipment_id || s.shipmentId),
+            s,
+          ]),
+        );
+
+        await runWithConcurrency(linkedOrders, 4, async (linked) => {
+          const sid = String(linked.shipstationDetails?.orderId || "");
+          const matchingShipment = shipmentById.get(sid);
+          if (!matchingShipment) return;
+          await syncOrderFromShipStation(linked, matchingShipment, {
+            allowRemoteLookup: false,
+            verifyLabelApi: false,
+          }).catch(() => null);
+        });
+      }
+    }
+
+    const shipmentsResponse = useSlimPayload
+      ? result.shipments.map(toSlimStoreShipment)
+      : result.shipments;
+
     res.status(200).json({
       status: "success",
-      results: result.shipments.length,
+      results: shipmentsResponse.length,
       data: {
         storeId: result.storeId,
         pagesFetched: result.pagesFetched,
-        shipments: result.shipments,
+        shipments: shipmentsResponse,
       },
     });
   } catch (error) {

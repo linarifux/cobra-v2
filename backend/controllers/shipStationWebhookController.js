@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import Order from '../models/Order.js';
 import Customer from '../models/Customer.js';
 import Inventory from '../models/Inventory.js';
@@ -17,13 +18,27 @@ import { syncShipmentDivisionTag } from './shipStationController.js';
 
 const DEFAULT_STORE_ID = '5008728';
 
+const cleanEnvValue = (val) =>
+  String(val ?? '')
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
+
 const getTargetStoreId = () =>
-  String(process.env.THOMAS_DAMBO_WOO_STORE_ID || DEFAULT_STORE_ID).trim();
+  cleanEnvValue(process.env.THOMAS_DAMBO_WOO_STORE_ID || DEFAULT_STORE_ID);
 
 const normalizeStoreId = (val) =>
-  String(val ?? '')
-    .trim()
-    .replace(/^se-/i, '');
+  cleanEnvValue(val).replace(/^se-/i, '');
+
+// Safely parses ShipStation v2 monetary objects ({ currency, amount }) or numeric primitives
+const parseMoneyValue = (val) => {
+  if (val === undefined || val === null) return 0;
+  if (typeof val === 'object') {
+    const nested = Number(val.amount ?? val.value ?? 0);
+    return Number.isFinite(nested) ? nested : 0;
+  }
+  const num = Number(val);
+  return Number.isFinite(num) ? num : 0;
+};
 
 const checkIfInternational = (countryStr) => {
   if (!countryStr) return false;
@@ -55,6 +70,30 @@ const convertWeightToOunces = (weightObj) => {
     return val * 0.035274;
   }
   return val; // ounce / oz
+};
+
+// Derive default package dimensions (in inches) from matched inventory item dimensions
+const deriveDefaultPackageDimensions = (mappedItems = []) => {
+  let maxLength = 0;
+  let maxWidth = 0;
+  let stackedHeight = 0;
+
+  mappedItems.forEach((item) => {
+    const l = Number(item._length) || 0;
+    const w = Number(item._width) || 0;
+    const h = Number(item._height) || 0;
+    const qty = Math.max(1, Number(item.quantity) || 1);
+
+    if (l > maxLength) maxLength = l;
+    if (w > maxWidth) maxWidth = w;
+    if (h > 0) stackedHeight += h * qty;
+  });
+
+  return {
+    length: maxLength > 0 ? Number(maxLength.toFixed(2)) : 10,
+    width: maxWidth > 0 ? Number(maxWidth.toFixed(2)) : 10,
+    height: stackedHeight > 0 ? Number(stackedHeight.toFixed(2)) : 10,
+  };
 };
 
 // Matches the sequential orderNumber format in orderController.js
@@ -170,7 +209,7 @@ const resolveDivisionCarrier = async (divisionId, shipment) => {
   const divisionCarriers = await Carrier.find({
     division: divisionId,
     isActive: true,
-  });
+  }).sort({ orderOfServices: 1, carrierType: 1 });
 
   const ssCarrierId = shipment.carrier_id || '';
   const ssServiceCode =
@@ -210,14 +249,30 @@ const resolveDivisionCarrier = async (divisionId, shipment) => {
 };
 
 // Core import routine for a single ShipStation v2 shipment
-const importShipStationShipmentToCobra = async (shipment) => {
-  const customerId = process.env.THOMAS_DAMBO_CUSTOMER_ID?.trim();
-  const divisionId = process.env.THOMAS_DAMBO_DIVISION_ID?.trim();
+const importShipStationShipmentToCobra = async (shipment, options = {}) => {
+  const customerId = cleanEnvValue(process.env.THOMAS_DAMBO_CUSTOMER_ID);
+  const envDivisionId = cleanEnvValue(process.env.THOMAS_DAMBO_DIVISION_ID);
+  const divisionId =
+    options?.divisionId && mongoose.Types.ObjectId.isValid(options.divisionId)
+      ? String(options.divisionId).trim()
+      : envDivisionId;
+  const overrideTagName = String(options?.tagName || '').trim();
   const targetStoreId = normalizeStoreId(getTargetStoreId());
 
   if (!customerId || !divisionId) {
-    throw new Error(
+    throw new AppError(
       'THOMAS_DAMBO_CUSTOMER_ID and THOMAS_DAMBO_DIVISION_ID must be configured in .env.',
+      500,
+    );
+  }
+
+  if (
+    !mongoose.Types.ObjectId.isValid(customerId) ||
+    !mongoose.Types.ObjectId.isValid(divisionId)
+  ) {
+    throw new AppError(
+      'THOMAS_DAMBO_CUSTOMER_ID or THOMAS_DAMBO_DIVISION_ID is not a valid MongoDB ObjectId.',
+      500,
     );
   }
 
@@ -259,7 +314,7 @@ const importShipStationShipmentToCobra = async (shipment) => {
       shipmentId,
   ).trim();
 
-  // Idempotency check: prevent duplicates on webhook retries or repeated manual imports
+  // Idempotency check: prevent duplicates, while still ensuring the division tag is attached on ShipStation
   const existingOrder = await Order.findOne({
     $or: [
       { 'shipstationDetails.orderId': shipmentId },
@@ -269,25 +324,42 @@ const importShipStationShipmentToCobra = async (shipment) => {
         orderSource: 'WOOCOMMERCE',
       },
     ],
-  });
+  }).populate('division', 'divisionName divisionCode tagName');
 
   if (existingOrder) {
+    let appliedDivisionTag = null;
+    try {
+      appliedDivisionTag = await syncShipmentDivisionTag(
+        shipmentId,
+        existingOrder,
+        shipment.tags || [],
+        overrideTagName,
+      );
+    } catch (tagErr) {
+      console.warn(
+        `[WooCommerce Tag Sync Warning] Existing Order ${existingOrder.orderNumber}:`,
+        tagErr.message,
+      );
+    }
+
     return {
       status: 'duplicate',
       shipmentId,
       orderId: existingOrder._id,
       orderNumber: existingOrder.orderNumber,
+      appliedDivisionTag,
     };
   }
 
   const customer = await Customer.findById(customerId);
   if (!customer) {
-    throw new Error(
+    throw new AppError(
       `Customer not found for THOMAS_DAMBO_CUSTOMER_ID (${customerId}).`,
+      500,
     );
   }
 
-  // Load division inventory once for SKU / weight / unitCost matching
+  // Load division inventory once for SKU / weight / dimensions / unitCost matching
   const divisionInventory = await Inventory.find({
     customer: customerId,
     division: divisionId,
@@ -303,9 +375,9 @@ const importShipStationShipmentToCobra = async (shipment) => {
     );
   };
 
-  // Map line items
+  // Map line items safely (handles ShipStation v2 monetary objects without producing NaN)
   const rawItems = Array.isArray(shipment.items) ? shipment.items : [];
-  const mappedItems = rawItems.map((item) => {
+  const enrichedItems = rawItems.map((item) => {
     const rawSku = String(
       item.sku || item.external_order_item_id || 'UNKNOWN',
     ).trim();
@@ -314,11 +386,11 @@ const importShipStationShipmentToCobra = async (shipment) => {
     const quantity = Number(item.quantity) || 1;
     const unitPrice =
       matchedStock?.unitCost !== undefined && matchedStock?.unitCost !== null
-        ? Number(matchedStock.unitCost)
-        : Number(item.unit_price ?? item.price ?? 0);
+        ? parseMoneyValue(matchedStock.unitCost)
+        : parseMoneyValue(item.unit_price ?? item.price ?? 0);
     const weightOz =
       matchedStock?.weight !== undefined && matchedStock?.weight !== null
-        ? Number(matchedStock.weight)
+        ? Number(matchedStock.weight) || 0
         : convertWeightToOunces(item.weight);
 
     return {
@@ -327,9 +399,18 @@ const importShipStationShipmentToCobra = async (shipment) => {
       quantity,
       unitPrice,
       totalPrice: Math.round(unitPrice * quantity * 100) / 100,
-      weight: weightOz,
+      weight: Number.isFinite(weightOz) ? weightOz : 0,
+      _length: Number(matchedStock?.length) || 0,
+      _width: Number(matchedStock?.width) || 0,
+      _height: Number(matchedStock?.height) || 0,
     };
   });
+
+  const defaultDims = deriveDefaultPackageDimensions(enrichedItems);
+
+  const mappedItems = enrichedItems.map(
+    ({ _length, _width, _height, ...orderItem }) => orderItem,
+  );
 
   // Map packages & compute operational weight in ounces
   const rawPackages = Array.isArray(shipment.packages) ? shipment.packages : [];
@@ -342,24 +423,28 @@ const importShipStationShipmentToCobra = async (shipment) => {
     rawPackages.length > 0
       ? rawPackages.map((pkg) => {
           const pkgWeightOz = convertWeightToOunces(pkg.weight);
+          const pkgLength = Number(pkg.dimensions?.length);
+          const pkgWidth = Number(pkg.dimensions?.width);
+          const pkgHeight = Number(pkg.dimensions?.height);
+
           return {
             packageCode: pkg.package_code || 'package',
             weightInOunces:
               pkgWeightOz > 0
                 ? Number(pkgWeightOz.toFixed(2))
                 : Number((derivedItemWeightOz || 16).toFixed(2)),
-            length: Number(pkg.dimensions?.length) || 10,
-            width: Number(pkg.dimensions?.width) || 10,
-            height: Number(pkg.dimensions?.height) || 10,
+            length: pkgLength > 0 ? pkgLength : defaultDims.length,
+            width: pkgWidth > 0 ? pkgWidth : defaultDims.width,
+            height: pkgHeight > 0 ? pkgHeight : defaultDims.height,
           };
         })
       : [
           {
             packageCode: 'package',
             weightInOunces: Number((derivedItemWeightOz || 16).toFixed(2)),
-            length: 10,
-            width: 10,
-            height: 10,
+            length: defaultDims.length,
+            width: defaultDims.width,
+            height: defaultDims.height,
           },
         ];
 
@@ -471,6 +556,7 @@ const importShipStationShipmentToCobra = async (shipment) => {
       shipmentId,
       orderDoc,
       shipment.tags || [],
+      overrideTagName,
     );
   } catch (tagErr) {
     console.warn(
@@ -588,7 +674,7 @@ const processWebhookBatch = async (resourceUrl) => {
 export const handleShipStationNewOrderWebhook = catchAsync(
   async (req, res, next) => {
     // 1. Verify shared webhook secret (query param or custom header)
-    const expectedSecret = process.env.SHIPSTATION_WEBHOOK_SECRET?.trim();
+    const expectedSecret = cleanEnvValue(process.env.SHIPSTATION_WEBHOOK_SECRET);
     if (expectedSecret) {
       const providedSecret =
         req.query.secret || req.headers['x-cobra-webhook-secret'];
@@ -646,6 +732,8 @@ export const handleShipStationNewOrderWebhook = catchAsync(
 export const importSingleShipStationShipment = catchAsync(
   async (req, res, next) => {
     const { shipmentId } = req.params;
+    const { divisionId, tagName } = req.body || {};
+
     if (!shipmentId) {
       return next(new AppError('Shipment ID is required.', 400));
     }
@@ -661,7 +749,25 @@ export const importSingleShipStationShipment = catchAsync(
       return next(new AppError('Shipment not found in ShipStation.', 404));
     }
 
-    const result = await importShipStationShipmentToCobra(shipment);
+    let result;
+    try {
+      result = await importShipStationShipmentToCobra(shipment, {
+        divisionId,
+        tagName,
+      });
+    } catch (error) {
+      console.error(
+        `[Manual WooCommerce Import Error] Shipment ${shipmentId}:`,
+        error,
+      );
+      if (error instanceof AppError) return next(error);
+      if (error.name === 'ValidationError' || error.name === 'CastError') {
+        return next(
+          new AppError(`Order Validation Error: ${error.message}`, 400),
+        );
+      }
+      return next(new AppError(`Import Error: ${error.message}`, 500));
+    }
 
     if (result.status === 'skipped') {
       return next(
@@ -717,7 +823,7 @@ export const registerThomasDamboWebhook = catchAsync(async (req, res, next) => {
   }
 
   // Append shared secret to webhook URL automatically if configured in .env
-  const webhookSecret = process.env.SHIPSTATION_WEBHOOK_SECRET?.trim();
+  const webhookSecret = cleanEnvValue(process.env.SHIPSTATION_WEBHOOK_SECRET);
   if (webhookSecret && !targetUrl.searchParams.has('secret')) {
     targetUrl.searchParams.set('secret', webhookSecret);
   }

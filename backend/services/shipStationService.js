@@ -18,6 +18,109 @@ export const shipStationAPI = axios.create({
   timeout: 30000,
 });
 
+// ==========================================
+// IN-MEMORY TTL CACHE + IN-FLIGHT COALESCING
+// ==========================================
+const responseCache = new Map(); // key -> { value, expiresAt }
+const inFlightRequests = new Map(); // key -> Promise
+const MAX_CACHE_ENTRIES = 120;
+
+const TTL = {
+  METADATA: 5 * 60 * 1000, // 5 min (warehouses, carriers, packages, freight, rate shoppers)
+  STORE_SHIPMENTS: 30 * 1000, // 30 sec
+  RECENT_SHIPMENTS: 15 * 1000, // 15 sec
+};
+
+const stableStringify = (obj = {}) => {
+  if (!obj || typeof obj !== 'object') return String(obj ?? '');
+  return JSON.stringify(
+    Object.keys(obj)
+      .sort()
+      .reduce((acc, k) => {
+        if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') {
+          acc[k] = obj[k];
+        }
+        return acc;
+      }, {}),
+  );
+};
+
+export const clearShipStationServiceCache = (prefix = '') => {
+  if (!prefix) {
+    responseCache.clear();
+    return;
+  }
+  for (const key of responseCache.keys()) {
+    if (key.startsWith(prefix)) {
+      responseCache.delete(key);
+    }
+  }
+};
+
+const cachedRequest = async (key, ttlMs, fetcher, { force = false } = {}) => {
+  const now = Date.now();
+
+  if (!force) {
+    const cached = responseCache.get(key);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
+    if (cached) responseCache.delete(key);
+
+    if (inFlightRequests.has(key)) {
+      return inFlightRequests.get(key);
+    }
+  }
+
+  const promise = (async () => {
+    try {
+      const value = await fetcher();
+      if (ttlMs > 0) {
+        if (responseCache.size >= MAX_CACHE_ENTRIES) {
+          const oldestKey = responseCache.keys().next().value;
+          if (oldestKey) responseCache.delete(oldestKey);
+        }
+        responseCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+      }
+      return value;
+    } finally {
+      inFlightRequests.delete(key);
+    }
+  })();
+
+  inFlightRequests.set(key, promise);
+  return promise;
+};
+
+// Retry helper for idempotent GET calls on ShipStation 429 / 5xx hiccups
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const getWithRetry = async (url, config = {}, retries = 2) => {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await shipStationAPI.get(url, config);
+    } catch (error) {
+      const status = error?.response?.status;
+      const isRetryable =
+        status === 429 || (status >= 500 && status < 600) || error.code === 'ECONNABORTED';
+
+      if (!isRetryable || attempt >= retries) {
+        throw error;
+      }
+
+      const retryAfterSec = Number(error?.response?.headers?.['retry-after']);
+      const delayMs =
+        !Number.isNaN(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 5000)
+          : 500 * 2 ** attempt;
+
+      attempt += 1;
+      await sleep(delayMs);
+    }
+  }
+};
+
 const handleApiError = (error, context) => {
   const detailedError = error.response?.data?.errors?.[0]?.message;
   const genericMessage =
@@ -29,28 +132,45 @@ const handleApiError = (error, context) => {
   throw new Error(message);
 };
 
-export const getWarehouses = async () => {
+// ==========================================
+// METADATA & LOOKUPS (TTL CACHED)
+// ==========================================
+
+export const getWarehouses = async ({ force = false } = {}) => {
   try {
-    const response = await shipStationAPI.get('/warehouses');
-    return response.data;
+    return await cachedRequest(
+      'meta:warehouses',
+      TTL.METADATA,
+      async () => (await getWithRetry('/warehouses')).data,
+      { force },
+    );
   } catch (error) {
     handleApiError(error, 'getWarehouses');
   }
 };
 
-export const getCarriers = async () => {
+export const getCarriers = async ({ force = false } = {}) => {
   try {
-    const response = await shipStationAPI.get('/carriers');
-    return response.data;
+    return await cachedRequest(
+      'meta:carriers',
+      TTL.METADATA,
+      async () => (await getWithRetry('/carriers')).data,
+      { force },
+    );
   } catch (error) {
     handleApiError(error, 'getCarriers');
   }
 };
 
-export const getCarrierPackages = async (carrierId) => {
+export const getCarrierPackages = async (carrierId, { force = false } = {}) => {
   try {
-    const response = await shipStationAPI.get(`/carriers/${carrierId}/packages`);
-    return response.data;
+    return await cachedRequest(
+      `meta:carrier_packages:${carrierId}`,
+      TTL.METADATA,
+      async () =>
+        (await getWithRetry(`/carriers/${encodeURIComponent(carrierId)}/packages`)).data,
+      { force },
+    );
   } catch (error) {
     handleApiError(error, 'getCarrierPackages');
   }
@@ -58,7 +178,7 @@ export const getCarrierPackages = async (carrierId) => {
 
 export const getOrders = async (params = {}) => {
   try {
-    const response = await shipStationAPI.get('/orders', { params });
+    const response = await getWithRetry('/orders', { params });
     return response.data;
   } catch (error) {
     handleApiError(error, 'getOrders');
@@ -80,7 +200,6 @@ export const getRatesWithShipmentId = async (shipmentId, rateOptions = {}) => {
       shipment_id: String(shipmentId),
       rate_options: rateOptions,
     };
-
     const response = await shipStationAPI.post('/rates', payload);
     return response.data;
   } catch (error) {
@@ -88,36 +207,45 @@ export const getRatesWithShipmentId = async (shipmentId, rateOptions = {}) => {
   }
 };
 
-export const getRateShoppers = async (params = {}) => {
+export const getRateShoppers = async (params = {}, { force = false } = {}) => {
   try {
     const queryParams = {
       sort_by: 'name',
       sort_dir: 'asc',
       ...params,
     };
-
-    const response = await shipStationAPI.get('rate_shoppers', {
-      params: queryParams,
-    });
-    return response.data;
+    return await cachedRequest(
+      `meta:rate_shoppers:${stableStringify(queryParams)}`,
+      TTL.METADATA,
+      async () => (await getWithRetry('/rate_shoppers', { params: queryParams })).data,
+      { force },
+    );
   } catch (error) {
     handleApiError(error, 'getRateShoppers');
   }
 };
 
-// --- Fetch Freight Providers (LTL / Freight API) ---
-export const getFreightProviders = async () => {
+export const getFreightProviders = async ({ force = false } = {}) => {
   try {
-    const response = await shipStationAPI.get('/freight/provider_accounts');
-    return response.data;
+    return await cachedRequest(
+      'meta:freight_providers',
+      TTL.METADATA,
+      async () => (await getWithRetry('/freight/provider_accounts')).data,
+      { force },
+    );
   } catch (error) {
     handleApiError(error, 'getFreightProviders');
   }
 };
 
+// ==========================================
+// SHIPMENTS & LABELS
+// ==========================================
+
 export const createLabel = async (labelPayload) => {
   try {
     const response = await shipStationAPI.post('/labels', labelPayload);
+    clearShipStationServiceCache('shipments:');
     return response.data;
   } catch (error) {
     handleApiError(error, 'createLabel');
@@ -127,9 +255,10 @@ export const createLabel = async (labelPayload) => {
 export const createLabelForShipment = async (shipmentId, labelPayload) => {
   try {
     const response = await shipStationAPI.post(
-      `/labels/shipment/${shipmentId}`,
+      `/labels/shipment/${encodeURIComponent(shipmentId)}`,
       labelPayload,
     );
+    clearShipStationServiceCache('shipments:');
     return response.data;
   } catch (error) {
     handleApiError(error, 'createLabelForShipment');
@@ -139,6 +268,7 @@ export const createLabelForShipment = async (shipmentId, labelPayload) => {
 export const createShipment = async (shipmentPayload) => {
   try {
     const response = await shipStationAPI.post('/shipments', shipmentPayload);
+    clearShipStationServiceCache('shipments:');
     return response.data;
   } catch (error) {
     handleApiError(error, 'createShipment');
@@ -147,7 +277,7 @@ export const createShipment = async (shipmentPayload) => {
 
 export const getShipmentById = async (shipmentId) => {
   try {
-    const response = await shipStationAPI.get(
+    const response = await getWithRetry(
       `/shipments/${encodeURIComponent(shipmentId)}`,
     );
     return response.data;
@@ -156,10 +286,14 @@ export const getShipmentById = async (shipmentId) => {
   }
 };
 
-export const getShipments = async (params = {}) => {
+export const getShipments = async (params = {}, { force = false } = {}) => {
   try {
-    const response = await shipStationAPI.get('/shipments', { params });
-    return response.data;
+    return await cachedRequest(
+      `shipments:list:${stableStringify(params)}`,
+      TTL.RECENT_SHIPMENTS,
+      async () => (await getWithRetry('/shipments', { params })).data,
+      { force },
+    );
   } catch (error) {
     handleApiError(error, 'getShipments');
   }
@@ -174,8 +308,18 @@ export const getShipmentsByStoreId = async (storeId, params = {}) => {
     page_size,
     store_id,
     storeId: _ignoredStoreId,
+    slim,
+    force,
     ...restParams
   } = params;
+
+  const isForce = force === true || force === 'true';
+  const cacheKey = `shipments:store:${normalizedTarget}:${stableStringify({
+    fetchAll,
+    requestedPage: requestedPage || null,
+    page_size: page_size || null,
+    ...restParams,
+  })}`;
 
   const pageSize = Math.min(Number(page_size) || 500, 500);
   const shouldFetchAll =
@@ -208,7 +352,7 @@ export const getShipmentsByStoreId = async (storeId, params = {}) => {
         ...(storeParamValue ? { store_id: storeParamValue } : {}),
       };
 
-      const response = await shipStationAPI.get('/shipments', {
+      const response = await getWithRetry('/shipments', {
         params: queryParams,
       });
       const data = response.data || {};
@@ -218,7 +362,9 @@ export const getShipmentsByStoreId = async (storeId, params = {}) => {
       totalPages = Number(data.pages) || 1;
       totalFromApi = Number(data.total) || collected.length;
 
-      if (!shouldFetchAll || batch.length === 0) break;
+      if (!shouldFetchAll || batch.length === 0 || batch.length < pageSize) {
+        break;
+      }
       currentPage += 1;
     }
 
@@ -226,42 +372,48 @@ export const getShipmentsByStoreId = async (storeId, params = {}) => {
   };
 
   try {
-    let result;
-    let filteredServerSide = true;
+    return await cachedRequest(
+      cacheKey,
+      TTL.STORE_SHIPMENTS,
+      async () => {
+        let result;
+        let filteredServerSide = true;
 
-    // ShipStation API v2 expects `se-<id>` for store_id on /v2/shipments
-    try {
-      result = await fetchPages(seStoreId);
-    } catch (firstErr) {
-      if (firstErr?.response?.status === 400) {
-        console.warn(
-          `[ShipStation] /shipments rejected store_id=${seStoreId}; scanning without store_id filter for ${normalizedTarget}.`,
+        try {
+          result = await fetchPages(seStoreId);
+        } catch (firstErr) {
+          if (firstErr?.response?.status === 400) {
+            console.warn(
+              `[ShipStation] /shipments rejected store_id=${seStoreId}; scanning without store_id filter for ${normalizedTarget}.`,
+            );
+            filteredServerSide = false;
+            result = await fetchPages(null);
+          } else {
+            throw firstErr;
+          }
+        }
+
+        const hasStoreField = result.collected.some(
+          (s) => extractStoreId(s) !== undefined && extractStoreId(s) !== null,
         );
-        filteredServerSide = false;
-        result = await fetchPages(null);
-      } else {
-        throw firstErr;
-      }
-    }
 
-    const hasStoreField = result.collected.some(
-      (s) => extractStoreId(s) !== undefined && extractStoreId(s) !== null,
+        const shipments =
+          hasStoreField || !filteredServerSide
+            ? result.collected.filter(
+                (s) => normalizeId(extractStoreId(s)) === normalizedTarget,
+              )
+            : result.collected;
+
+        return {
+          storeId: normalizedTarget,
+          shipments,
+          total: shipments.length,
+          pagesFetched: shouldFetchAll ? result.totalPages : 1,
+          totalScanned: result.totalFromApi,
+        };
+      },
+      { force: isForce },
     );
-
-    const shipments =
-      hasStoreField || !filteredServerSide
-        ? result.collected.filter(
-            (s) => normalizeId(extractStoreId(s)) === normalizedTarget,
-          )
-        : result.collected;
-
-    return {
-      storeId: normalizedTarget,
-      shipments,
-      total: shipments.length,
-      pagesFetched: shouldFetchAll ? result.totalPages : 1,
-      totalScanned: result.totalFromApi,
-    };
   } catch (error) {
     handleApiError(error, 'getShipmentsByStoreId');
   }
@@ -273,6 +425,7 @@ export const updateShipment = async (shipmentId, shipmentPayload) => {
       `/shipments/${encodeURIComponent(shipmentId)}`,
       shipmentPayload,
     );
+    clearShipStationServiceCache('shipments:');
     return response.data;
   } catch (error) {
     handleApiError(error, 'updateShipment');
@@ -285,16 +438,26 @@ export const restoreShipment = async (shipmentId) => {
       `/shipments/${encodeURIComponent(shipmentId)}/restore`,
       {},
     );
+    clearShipStationServiceCache('shipments:');
     return response.data;
   } catch (error) {
     handleApiError(error, 'restoreShipment');
   }
 };
 
+export const getLabelById = async (labelId) => {
+  try {
+    const response = await getWithRetry(`/labels/${encodeURIComponent(labelId)}`);
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'getLabelById');
+  }
+};
+
 export const getLabelByExternalId = async (externalShipmentId) => {
   try {
     const query = new URLSearchParams({ label_download_type: 'url' }).toString();
-    const response = await shipStationAPI.get(
+    const response = await getWithRetry(
       `/labels/external_shipment_id/${encodeURIComponent(externalShipmentId)}?${query}`,
     );
     return response.data;
@@ -303,11 +466,26 @@ export const getLabelByExternalId = async (externalShipmentId) => {
   }
 };
 
+export const getLabelsByShipmentId = async (shipmentId) => {
+  try {
+    const response = await getWithRetry('/labels', {
+      params: {
+        shipment_id: String(shipmentId),
+        label_download_type: 'url',
+      },
+    });
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'getLabelsByShipmentId');
+  }
+};
+
 export const fetchLabelBufferAsBase64 = async (url) => {
   try {
     const response = await axios.get(url, {
       headers: { 'api-key': apiKey },
       responseType: 'arraybuffer',
+      timeout: 30000,
     });
     return Buffer.from(response.data, 'binary').toString('base64');
   } catch (error) {
@@ -325,6 +503,7 @@ export const cancelShipment = async (shipmentId) => {
       `/shipments/${encodeURIComponent(shipmentId)}/cancel`,
       {},
     );
+    clearShipStationServiceCache('shipments:');
     return response.data;
   } catch (error) {
     handleApiError(error, 'cancelShipment');
@@ -337,6 +516,7 @@ export const voidLabel = async (labelId) => {
       `/labels/${encodeURIComponent(labelId)}/void`,
       {},
     );
+    clearShipStationServiceCache('shipments:');
     return response.data;
   } catch (error) {
     handleApiError(error, 'voidLabel');
@@ -346,6 +526,7 @@ export const voidLabel = async (labelId) => {
 export const connectUpsCarrier = async (payload) => {
   try {
     const response = await shipStationAPI.post('/connections/carriers/ups', payload);
+    clearShipStationServiceCache('meta:carriers');
     return response.data;
   } catch (error) {
     handleApiError(error, 'connectUpsCarrier');
@@ -358,14 +539,13 @@ export const connectUpsCarrier = async (payload) => {
 
 export const getTags = async () => {
   try {
-    const response = await shipStationAPI.get('/tags');
+    const response = await getWithRetry('/tags');
     return response.data;
   } catch (error) {
     handleApiError(error, 'getTags');
   }
 };
 
-// ShipStation API v2 uses POST /v2/tags/{tag_name} (accepts string or { name })
 export const createTag = async (tagInput) => {
   try {
     const tagName =
@@ -424,7 +604,7 @@ export const removeTagFromShipment = async (shipmentId, tagName) => {
 
 export const listWebhooks = async () => {
   try {
-    const response = await shipStationAPI.get('/environment/webhooks');
+    const response = await getWithRetry('/environment/webhooks');
     return response.data;
   } catch (error) {
     handleApiError(error, 'listWebhooks');
@@ -454,7 +634,6 @@ export const deleteWebhook = async (webhookId) => {
   }
 };
 
-// Fetches all shipments from a ShipStation v2 webhook `resource_url` (handles multi-page batches)
 export const fetchWebhookShipments = async (resourceUrl) => {
   let parsedUrl;
   try {
@@ -463,7 +642,6 @@ export const fetchWebhookShipments = async (resourceUrl) => {
     throw new Error('Invalid webhook resource_url.');
   }
 
-  // SSRF guard: strictly allow ShipStation HTTPS hosts
   const allowedHost =
     parsedUrl.protocol === 'https:' &&
     (parsedUrl.hostname === 'api.shipstation.com' ||
@@ -509,7 +687,6 @@ export const fetchWebhookShipments = async (resourceUrl) => {
         nextUrl = null;
       }
     } else if (data.shipment_id || data.shipmentId) {
-      // Single shipment object response
       shipments.push(data);
       nextUrl = null;
     } else {

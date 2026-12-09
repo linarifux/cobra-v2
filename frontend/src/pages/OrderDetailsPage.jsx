@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { toast } from 'sonner';
@@ -189,6 +189,8 @@ export default function OrderDetailsPage() {
   const [isCreatingShipment, setIsCreatingShipment] = useState(false);
 
   const [isSaving, setIsSaving] = useState(false);
+  const [isSyncingShipStation, setIsSyncingShipStation] = useState(false);
+  const [isManualSsSyncing, setIsManualSsSyncing] = useState(false);
   const [isGeneratingLabel, setIsGeneratingLabel] = useState(false);
   const [isDownloadingLabel, setIsDownloadingLabel] = useState(false);
   const [isGeneratingDocs, setIsGeneratingDocs] = useState(false);
@@ -206,11 +208,18 @@ export default function OrderDetailsPage() {
     { id: generateLocalId(), packageCode: 'package', weightInOunces: 16, length: 10, width: 10, height: 10 }
   ]);
 
+  const latestOrderRef = useRef(currentOrder);
+  useEffect(() => {
+    latestOrderRef.current = currentOrder;
+  }, [currentOrder]);
+
+  const isSyncingInFlightRef = useRef(false);
+
   const ssData = currentOrder?.shipstationDetails || currentOrder?.shipstationOrder || currentOrder?.shipstation || null;
   const ssOrderId = ssData?.orderId || currentOrder?.shipstationOrderId || null;
   const ssLabelId = ssData?.labelId || null;
 
-  // Resolve live ShipStation shipment status to detect shipments cancelled externally in ShipStation
+  // Resolve live ShipStation shipment status to detect external updates on ShipStation
   const liveShipStationShipment = ssOrderId
     ? (ssShipmentsById[ssOrderId] ||
       ((ssSelectedShipment?.shipment_id || ssSelectedShipment?.shipmentId) === ssOrderId
@@ -226,12 +235,29 @@ export default function OrderDetailsPage() {
   ).toLowerCase();
 
   const isShipStationCancelled = Boolean(ssOrderId) && liveShipStationStatus === 'cancelled';
+  const isShipStationLabelVoided =
+    Boolean(ssOrderId) &&
+    liveShipStationStatus === 'pending' &&
+    (Boolean(ssLabelId) || currentOrder?.status === 'Shipped');
   const isCheckingShipStation = Boolean(ssOrderId) && ssShipmentLoadStatus === 'loading';
 
-  const hasShipStationLabel = Boolean(ssLabelId || purchasedLabelId) && !isShipStationCancelled;
-  const isLabelPurchased = hasShipStationLabel || (!!shipping.trackingNumber && !isShipStationCancelled);
+  const hasShipStationLabel =
+    Boolean(ssLabelId || purchasedLabelId) &&
+    !isShipStationCancelled &&
+    !isShipStationLabelVoided;
+  const isLabelPurchased =
+    hasShipStationLabel ||
+    (!!shipping.trackingNumber &&
+      !isShipStationCancelled &&
+      !isShipStationLabelVoided);
   // Treat a ShipStation-cancelled shipment as needing re-creation when COBRA is Picked
   const isShipmentCreated = Boolean(ssOrderId) && !isShipStationCancelled;
+  const canSyncShipStationOnSave =
+    isShipmentCreated &&
+    !isLabelPurchased &&
+    liveShipStationStatus !== 'label_purchased' &&
+    !['Cancelled', 'Shipped', 'Delivered', 'Billed'].includes(orderStatus);
+
   const isNetSuiteOrder = currentOrder?.orderSource === 'NETSUITE';
   const isWooCommerceOrder = currentOrder?.orderSource === 'WOOCOMMERCE';
   const wooOrderNumber =
@@ -253,9 +279,9 @@ export default function OrderDetailsPage() {
     }
   };
 
-  // For NetSuite/WooCommerce orders, keep shippingCost at 0 until ShipStation creates the label
+  // For NetSuite/WooCommerce orders, keep shippingCost at 0 until a label is active
   const effectiveShippingCost =
-    (isNetSuiteOrder || isWooCommerceOrder) && !hasShipStationLabel
+    (isNetSuiteOrder || isWooCommerceOrder) && !isLabelPurchased
       ? 0
       : Number(shipping.shippingCost || 0);
 
@@ -302,6 +328,130 @@ export default function OrderDetailsPage() {
     ...overrides
   });
 
+  // Helper: sync local timeline state immediately from an updated order object
+  const applyOrderTimestamps = useCallback((updatedOrder) => {
+    if (!updatedOrder) return;
+    if (updatedOrder.shipmentCreatedAt !== undefined) {
+      setShipmentCreatedAt(formatDatetimeLocal(updatedOrder.shipmentCreatedAt));
+    }
+    if (updatedOrder.shippedAt !== undefined) {
+      setShippedAt(formatDatetimeLocal(updatedOrder.shippedAt));
+    }
+    if (updatedOrder.deliveredAt !== undefined) {
+      setDeliveredAt(formatDatetimeLocal(updatedOrder.deliveredAt));
+    }
+    if (updatedOrder.cancelledAt !== undefined) {
+      setCancelledAt(formatDatetimeLocal(updatedOrder.cancelledAt));
+    }
+  }, []);
+
+  // Two-way ShipStation status sync (Shipped / Label Voided -> Pending / Delivered / Hold / Cancelled)
+  const syncWithShipStation = useCallback(
+    async ({ manual = false } = {}) => {
+      const activeOrder = latestOrderRef.current;
+      const activeSsDetails =
+        activeOrder?.shipstationDetails ||
+        activeOrder?.shipstationOrder ||
+        activeOrder?.shipstation ||
+        null;
+      const targetShipmentId =
+        activeSsDetails?.orderId || activeOrder?.shipstationOrderId || null;
+
+      if (!targetShipmentId || !activeOrder?._id || isSyncingInFlightRef.current) {
+        return;
+      }
+
+      isSyncingInFlightRef.current = true;
+      if (manual) setIsManualSsSyncing(true);
+
+      const prevStatus = activeOrder.status;
+      const prevSsStatus = String(activeSsDetails?.orderStatus || '').toLowerCase();
+
+      try {
+        const res = await dispatch(
+          fetchShipStationShipmentById({
+            shipmentId: targetShipmentId,
+            forceRefresh: true,
+          })
+        ).unwrap();
+
+        const syncedOrder = res?.order;
+        const fetchedStatus = String(
+          res?.shipment?.shipment_status || res?.shipment?.shipmentStatus || ''
+        ).toLowerCase();
+
+        if (res?.synced && syncedOrder) {
+          setOrderStatus(syncedOrder.status);
+          applyOrderTimestamps(syncedOrder);
+
+          if (
+            res?.syncedAction === 'label_voided' ||
+            syncedOrder.status === 'Pending'
+          ) {
+            setPurchasedLabelId(null);
+            setShippedAt('');
+            setShipping((prev) => ({
+              ...prev,
+              trackingNumber: '',
+              shippingCost: 0,
+            }));
+            setNetSuiteSyncState({ synced: false, error: null });
+          } else if (syncedOrder.shippingDetails) {
+            setShipping((prev) => ({
+              ...prev,
+              trackingNumber:
+                syncedOrder.shippingDetails.trackingNumber || prev.trackingNumber,
+              shippingCost:
+                syncedOrder.shippingDetails.shippingCost ?? prev.shippingCost,
+            }));
+          }
+
+          if (syncedOrder.shipstationDetails?.labelId) {
+            setPurchasedLabelId(syncedOrder.shipstationDetails.labelId);
+          } else if (res?.syncedAction === 'label_voided') {
+            setPurchasedLabelId(null);
+          }
+
+          toast.info(
+            res?.syncedAction === 'label_voided'
+              ? 'Label voided on ShipStation — order reverted to Pending in COBRA.'
+              : `Synced with ShipStation — order status updated to ${syncedOrder.status}.`
+          );
+
+          dispatch(fetchOrderById(activeOrder._id));
+          dispatch(fetchOrders({}));
+          if (syncedOrder.status === 'Cancelled') {
+            dispatch(fetchInventory());
+          }
+        } else if (
+          ((fetchedStatus === 'label_purchased' || fetchedStatus === 'shipped') &&
+            (prevStatus !== 'Shipped' || prevSsStatus !== 'label_purchased')) ||
+          (fetchedStatus === 'delivered' && prevStatus !== 'Delivered') ||
+          (fetchedStatus === 'pending' &&
+            (prevStatus === 'Shipped' || prevSsStatus === 'label_purchased'))
+        ) {
+          dispatch(fetchOrderById(activeOrder._id));
+          dispatch(fetchOrders({}));
+          if (manual) {
+            toast.success('Order refreshed from ShipStation.');
+          }
+        } else if (manual) {
+          toast.success(
+            `ShipStation status is up to date (${fetchedStatus || prevSsStatus || 'synced'}).`
+          );
+        }
+      } catch (err) {
+        if (manual) {
+          toast.error('Could not sync with ShipStation.');
+        }
+      } finally {
+        isSyncingInFlightRef.current = false;
+        if (manual) setIsManualSsSyncing(false);
+      }
+    },
+    [dispatch, applyOrderTimestamps]
+  );
+
   useEffect(() => {
     const customerId = currentOrder?.customer?._id || currentOrder?.customer;
     if (customerId) {
@@ -309,45 +459,33 @@ export default function OrderDetailsPage() {
     }
   }, [currentOrder?.customer, dispatch]);
 
-  // Fetch live ShipStation shipment status and refresh COBRA if a fresh ShipStation cancellation was synced
+  // Run ShipStation sync on initial mount of ssOrderId AND whenever the browser tab regains focus
   useEffect(() => {
-    let isMounted = true;
-
-    if (ssOrderId) {
-      const wasUnsyncedInCobra =
-        String(ssData?.orderStatus || '').toLowerCase() !== 'cancelled' &&
-        currentOrder?.status !== 'Cancelled';
-
-      dispatch(
-        fetchShipStationShipmentById({ shipmentId: ssOrderId, forceRefresh: true })
-      )
-        .unwrap()
-        .then((res) => {
-          if (!isMounted) return;
-          const fetchedStatus = String(
-            res?.shipment?.shipment_status || res?.shipment?.shipmentStatus || ''
-          ).toLowerCase();
-
-          if (fetchedStatus === 'cancelled' && wasUnsyncedInCobra && currentOrder?._id) {
-            setOrderStatus('Cancelled');
-            setCancelledAt(formatDatetimeLocal(new Date().toISOString()));
-            toast.info('Order cancelled on ShipStation — status updated to Cancelled in COBRA.');
-            dispatch(fetchOrderById(currentOrder._id));
-            dispatch(fetchOrders({}));
-            dispatch(fetchInventory());
-          }
-        })
-        .catch(() => {
-          // Non-fatal: UI continues using stored order details
-        });
-    } else {
+    if (!ssOrderId) {
       dispatch(clearSelectedShipment());
+      return;
     }
 
-    return () => {
-      isMounted = false;
+    syncWithShipStation({ manual: false });
+
+    const handleWindowFocus = () => {
+      syncWithShipStation({ manual: false });
     };
-  }, [ssOrderId, dispatch]);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        syncWithShipStation({ manual: false });
+      }
+    };
+
+    window.addEventListener('focus', handleWindowFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [ssOrderId, syncWithShipStation, dispatch]);
 
   const processingFeesPreview = useMemo(() => {
     const config = customerCharges.length > 0 ? customerCharges[0] : {};
@@ -460,7 +598,8 @@ export default function OrderDetailsPage() {
       const orderHasLabel = Boolean(
         currentOrder?.shipstationDetails?.labelId ||
         currentOrder?.shipstationOrder?.labelId ||
-        currentOrder?.shipstation?.labelId
+        currentOrder?.shipstation?.labelId ||
+        currentOrder?.shippingDetails?.trackingNumber
       );
 
       setOrderStatus(currentOrder.status || 'New');
@@ -564,23 +703,6 @@ export default function OrderDetailsPage() {
       }
     }
     return payload;
-  };
-
-  // Helper: sync local timeline state immediately from an updated order object
-  const applyOrderTimestamps = (updatedOrder) => {
-    if (!updatedOrder) return;
-    if (updatedOrder.shipmentCreatedAt !== undefined) {
-      setShipmentCreatedAt(formatDatetimeLocal(updatedOrder.shipmentCreatedAt));
-    }
-    if (updatedOrder.shippedAt !== undefined) {
-      setShippedAt(formatDatetimeLocal(updatedOrder.shippedAt));
-    }
-    if (updatedOrder.deliveredAt !== undefined) {
-      setDeliveredAt(formatDatetimeLocal(updatedOrder.deliveredAt));
-    }
-    if (updatedOrder.cancelledAt !== undefined) {
-      setCancelledAt(formatDatetimeLocal(updatedOrder.cancelledAt));
-    }
   };
 
   const addPackage = () => {
@@ -1066,6 +1188,58 @@ export default function OrderDetailsPage() {
         dispatch(fetchInventory());
         dispatch(invalidateShipStationShipmentCache());
         toast.success('Order cancelled. Items returned to stock and shipment reversed.');
+      } else if (canSyncShipStationOnSave) {
+        // Push saved COBRA changes directly to the linked pending ShipStation shipment
+        setIsSyncingShipStation(true);
+        try {
+          const shipstationUpdatePayload = {
+            packages: payloadPackages.map(p => ({
+              packageCode: p.packageCode || 'package',
+              weightInOunces: Number(p.weightInOunces) || 16,
+              length: Number(p.length) || 10,
+              width: Number(p.width) || 10,
+              height: Number(p.height) || 10,
+            })),
+            isResidential: fulfillmentData.isResidential,
+            carrierCode: shipping.carrierType,
+            serviceCode: shipping.serviceCode,
+            cartoons: Number(cartoonsCount) || 0,
+            pallets: Number(palletsCount) || 0,
+            totalBoxes: payloadPackages.length,
+            totalWeightOunces: finalPayloadWeightOz,
+            processingFees: processingFeesPreview,
+          };
+
+          const ssRes = await api.put(
+            `/shipstation/shipments/${currentOrder._id}`,
+            shipstationUpdatePayload
+          );
+
+          const updatedShipmentId =
+            ssRes.data?.data?.order?.shipstationDetails?.orderId || ssOrderId;
+
+          dispatch(invalidateShipStationShipmentCache());
+          if (updatedShipmentId) {
+            dispatch(
+              fetchShipStationShipmentById({
+                shipmentId: updatedShipmentId,
+                forceRefresh: true,
+              })
+            );
+          }
+
+          toast.success('Order saved and synced to ShipStation.');
+        } catch (ssError) {
+          const ssErrMsg =
+            ssError?.response?.data?.message ||
+            ssError?.message ||
+            'ShipStation rejected the shipment update.';
+          toast.warning('Order saved in COBRA, but ShipStation update failed.', {
+            description: ssErrMsg,
+          });
+        } finally {
+          setIsSyncingShipStation(false);
+        }
       } else {
         toast.success('Order saved successfully.');
       }
@@ -1074,6 +1248,7 @@ export default function OrderDetailsPage() {
     } catch (error) {
       toast.error(`Failed to save order: ${error}`);
     } finally {
+      setIsSyncingShipStation(false);
       setIsSaving(false);
     }
   };
@@ -1461,7 +1636,11 @@ export default function OrderDetailsPage() {
         <div className="flex flex-col items-center gap-3 text-slate-400">
           <Loader2 className="animate-spin text-brand-gold" size={32} />
           <p className="text-xs font-black uppercase tracking-widest">
-            {isSaving ? 'Processing Securely...' : 'Loading Details...'}
+            {isSyncingShipStation
+              ? 'Syncing Shipment with ShipStation...'
+              : isSaving
+                ? 'Processing Securely...'
+                : 'Loading Details...'}
           </p>
         </div>
       </div>
@@ -1480,6 +1659,8 @@ export default function OrderDetailsPage() {
       <OrderHeaderActions
         orderStatus={orderStatus}
         isSaving={isSaving}
+        isSyncingShipStation={isSyncingShipStation}
+        canSyncShipStationOnSave={canSyncShipStationOnSave}
         isDeleting={isDeleting}
         isCancellingOrder={isCancellingOrder}
         isGeneratingDocs={isGeneratingDocs}
@@ -1671,11 +1852,28 @@ export default function OrderDetailsPage() {
                 </div>
               </div>
 
-              {liveShipStationStatus && (
-                <span className="text-[10px] font-black uppercase tracking-widest px-2.5 py-1 rounded-lg bg-white/90 border border-sky-200 text-sky-800 shrink-0">
-                  ShipStation: {liveShipStationStatus}
-                </span>
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                {liveShipStationStatus && (
+                  <span className="text-[10px] font-black uppercase tracking-widest px-2.5 py-1 rounded-lg bg-white/90 border border-sky-200 text-sky-800">
+                    ShipStation: {liveShipStationStatus}
+                  </span>
+                )}
+                {ssOrderId && (
+                  <button
+                    type="button"
+                    onClick={() => syncWithShipStation({ manual: true })}
+                    disabled={isManualSsSyncing || isCheckingShipStation}
+                    title="Sync latest status & label changes from ShipStation"
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-black uppercase tracking-widest transition-all shadow-2xs disabled:opacity-60 cursor-pointer"
+                  >
+                    <RefreshCw
+                      size={11}
+                      className={isManualSsSyncing || isCheckingShipStation ? 'animate-spin' : ''}
+                    />
+                    <span>Sync</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -1758,7 +1956,7 @@ export default function OrderDetailsPage() {
             setShipping={setShipping}
             processingFeesPreview={processingFeesPreview}
             liveWeightOz={finalPayloadWeightOz}
-            isLabelPurchased={hasShipStationLabel}
+            isLabelPurchased={isLabelPurchased}
           />
         </div>
       </div>

@@ -15,6 +15,8 @@ import { useNavigate } from 'react-router-dom';
 export default function OrderHeaderActions({
   orderStatus,
   isSaving,
+  isSyncingShipStation = false,
+  canSyncShipStationOnSave = false,
   isDeleting,
   isCancellingOrder,
   isGeneratingDocs,
@@ -40,6 +42,8 @@ export default function OrderHeaderActions({
   const canOpenLabelDrawer =
     isShipmentCreated && !isShipStationCancelled && !isSyncingNetSuite;
 
+  const isBusy = isSaving || isSyncingShipStation;
+
   return (
     <div className="flex items-center justify-between bg-white/30 p-3 rounded-2xl border border-white/50 backdrop-blur-xl transition-all duration-300 gap-4 shadow-sm">
       <button
@@ -55,7 +59,7 @@ export default function OrderHeaderActions({
       <div className="flex gap-2 shrink-0 flex-wrap justify-end">
         <button
           onClick={handleDeleteOrder}
-          disabled={isSaving || isDeleting || isCancellingOrder}
+          disabled={isBusy || isDeleting || isCancellingOrder}
           className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-50 text-slate-500 border border-slate-200 rounded-xl text-[11px] font-black shadow-sm hover:bg-slate-100 hover:text-slate-700 transition-all duration-200 disabled:opacity-70"
         >
           {isDeleting ? (
@@ -69,7 +73,7 @@ export default function OrderHeaderActions({
         {orderStatus !== 'Cancelled' && (
           <button
             onClick={handleCancelOrder}
-            disabled={isSaving || isDeleting || isCancellingOrder}
+            disabled={isBusy || isDeleting || isCancellingOrder}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-red-50 text-red-600 border border-red-200 rounded-xl text-[11px] font-black shadow-sm hover:bg-red-100 transition-all duration-200 disabled:opacity-70"
           >
             {isCancellingOrder ? (
@@ -85,7 +89,7 @@ export default function OrderHeaderActions({
 
         <button
           onClick={handlePrintDocsAndPick}
-          disabled={isGeneratingDocs || isSaving}
+          disabled={isGeneratingDocs || isBusy}
           className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-[11px] font-black shadow-lg transition-all duration-200 bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-70"
         >
           {isGeneratingDocs ? (
@@ -98,21 +102,26 @@ export default function OrderHeaderActions({
 
         <button
           onClick={handleSaveOrder}
-          disabled={isSaving || isDeleting}
+          disabled={isBusy || isDeleting}
+          title={
+            canSyncShipStationOnSave
+              ? 'Save changes in COBRA and update the linked ShipStation shipment'
+              : 'Save order changes in COBRA'
+          }
           className="flex items-center gap-1.5 px-4 py-1.5 bg-slate-900 text-white rounded-xl text-[11px] font-black shadow-lg hover:bg-slate-800 transition-all duration-200 disabled:opacity-70"
         >
-          {isSaving ? (
+          {isBusy ? (
             <Loader2 size={13} className="animate-spin" />
           ) : (
             <Save size={13} />
           )}{' '}
-          Save Changes
+          {isSyncingShipStation ? 'Syncing ShipStation...' : 'Save Changes'}
         </button>
 
         {orderStatus === 'Picked' && (
           <button
             onClick={() => setCreateShipmentModalOpen(true)}
-            disabled={!canCreateOrRecreateShipment || isSaving || isCheckingShipStation}
+            disabled={!canCreateOrRecreateShipment || isBusy || isCheckingShipStation}
             title={
               isShipStationCancelled
                 ? 'Previous ShipStation shipment was cancelled. Click to update/recreate as pending.'
@@ -121,7 +130,7 @@ export default function OrderHeaderActions({
                   : 'Create shipment in ShipStation.'
             }
             className={`flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-[11px] font-black shadow-lg transition-all duration-200 ${
-              !canCreateOrRecreateShipment || isSaving || isCheckingShipStation
+              !canCreateOrRecreateShipment || isBusy || isCheckingShipStation
                 ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
                 : isShipStationCancelled
                   ? 'bg-amber-600 text-white shadow-amber-600/20 hover:scale-105'
@@ -141,14 +150,14 @@ export default function OrderHeaderActions({
 
         <button
           onClick={() => setFulfillOpen(true)}
-          disabled={!canOpenLabelDrawer}
+          disabled={!canOpenLabelDrawer || isBusy}
           title={
             isShipStationCancelled
               ? 'Shipment is cancelled in ShipStation. Recreate the shipment first.'
               : ''
           }
           className={`flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-[11px] font-black shadow-lg transition-all duration-200 ${
-            !canOpenLabelDrawer
+            !canOpenLabelDrawer || isBusy
               ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
               : 'bg-brand-gold text-white shadow-brand-gold/20 hover:scale-105'
           }`}

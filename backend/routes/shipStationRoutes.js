@@ -6,6 +6,7 @@ import {
   // fetchStores,
   fetchShipmentsByStore,
   fetchShipmentById,
+  syncActiveShipStationOrders,
   fetchCarriers,
   generateOrderLabel,
   createOrderShipment,
@@ -67,12 +68,15 @@ router.post('/rates/live', fetchLiveRates);
 router.post('/checkout/rates', getCheckoutRates);
 router.post('/shipments/:shipmentId/get-rates', fetchRatesWithShipmentId);
 
-// --- Fulfillment & Logistics ---
+// --- Two-Way Status Sync & Manual Import ---
+router.post('/sync-orders', syncActiveShipStationOrders);
 router.post(
   '/shipments/:shipmentId/import',
   restrictTo('admin', 'super_admin', 'staff'),
   importSingleShipStationShipment,
 );
+
+// --- Fulfillment & Logistics ---
 router.get('/shipments/:shipmentId', fetchShipmentById);
 router.post(
   '/label/:orderId',

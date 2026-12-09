@@ -3,11 +3,23 @@ import api from '../../utils/api';
 
 export const THOMAS_DAMBO_WOO_STORE_ID = '5008728';
 
+// Stale-While-Revalidate (SWR) freshness windows
+const STORE_SHIPMENTS_TTL_MS = 60 * 1000; // 1 min
+const SYNC_ORDERS_TTL_MS = 30 * 1000; // 30 sec
+const METADATA_TTL_MS = 5 * 60 * 1000; // 5 min
+
 const extractError = (error, fallback = 'ShipStation request failed') =>
   error?.response?.data?.message ||
   error?.response?.data?.error ||
   error?.message ||
   fallback;
+
+const serializeParams = (params = {}) => {
+  const entries = Object.entries(params || {})
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(entries);
+};
 
 // ==========================================
 // ASYNC THUNKS — METADATA & LOOKUPS
@@ -15,14 +27,32 @@ const extractError = (error, fallback = 'ShipStation request failed') =>
 
 export const fetchShipStationWarehouses = createAsyncThunk(
   'shipstation/fetchWarehouses',
-  async (_, { rejectWithValue }) => {
+  async (arg = {}, { rejectWithValue }) => {
     try {
-      const response = await api.get('/shipstation/warehouses');
+      const response = await api.get(
+        '/shipstation/warehouses',
+        arg?.forceRefresh ? { params: { force: 'true' } } : undefined,
+      );
       const raw = response.data?.data?.warehouses ?? [];
       return Array.isArray(raw) ? raw : raw?.warehouses || [];
     } catch (error) {
       return rejectWithValue(extractError(error, 'Failed to fetch warehouses'));
     }
+  },
+  {
+    condition: (arg, { getState }) => {
+      if (arg?.forceRefresh) return true;
+      const ss = getState().shipstation;
+      if (ss?.warehousesStatus === 'loading') return false;
+      if (
+        ss?.warehouses?.length > 0 &&
+        ss?.warehousesFetchedAt &&
+        Date.now() - ss.warehousesFetchedAt < METADATA_TTL_MS
+      ) {
+        return false;
+      }
+      return true;
+    },
   },
 );
 
@@ -38,8 +68,6 @@ export const fetchShipStationStores = createAsyncThunk(
   },
 );
 
-// Supports dispatch(fetchShipStationShipmentsByStore('5008728'))
-// OR dispatch(fetchShipStationShipmentsByStore({ storeId: '5008728', params: { shipment_status: 'pending' }, forceRefresh: true }))
 export const fetchShipStationShipmentsByStore = createAsyncThunk(
   'shipstation/fetchShipmentsByStore',
   async (arg = THOMAS_DAMBO_WOO_STORE_ID, { getState, rejectWithValue }) => {
@@ -50,29 +78,38 @@ export const fetchShipStationShipmentsByStore = createAsyncThunk(
       ).trim();
       const params = !isPrimitive && arg?.params ? arg.params : {};
       const forceRefresh = !isPrimitive && Boolean(arg?.forceRefresh);
+      const paramsKey = serializeParams(params);
 
       if (!storeId) {
         return rejectWithValue('Store ID is required.');
       }
 
-      const hasFilterParams = Object.keys(params).length > 0;
       const cached = getState().shipstation?.shipmentsByStoreId?.[storeId];
+      const cachedMeta =
+        getState().shipstation?.storeShipmentsMetaById?.[storeId];
+      const isFresh =
+        cachedMeta?.lastFetchedMs &&
+        Date.now() - cachedMeta.lastFetchedMs < STORE_SHIPMENTS_TTL_MS;
 
-      // Serve from cache only when unfiltered and not forcing refresh
-      if (!forceRefresh && !hasFilterParams && Array.isArray(cached)) {
+      if (
+        !forceRefresh &&
+        isFresh &&
+        Array.isArray(cached) &&
+        cachedMeta?.paramsKey === paramsKey
+      ) {
         return {
           storeId,
+          paramsKey,
           shipments: cached,
-          pagesFetched:
-            getState().shipstation?.storeShipmentsMetaById?.[storeId]
-              ?.pagesFetched || 1,
+          pagesFetched: cachedMeta?.pagesFetched || 1,
           fromCache: true,
         };
       }
 
+      const requestParams = forceRefresh ? { ...params, force: true } : params;
       const response = await api.get(
         `/shipstation/stores/${encodeURIComponent(storeId)}/shipments`,
-        { params },
+        { params: requestParams },
       );
 
       const data = response.data?.data || {};
@@ -80,6 +117,7 @@ export const fetchShipStationShipmentsByStore = createAsyncThunk(
 
       return {
         storeId: String(data.storeId || storeId),
+        paramsKey,
         shipments,
         pagesFetched: Number(data.pagesFetched) || 1,
         fromCache: false,
@@ -90,17 +128,43 @@ export const fetchShipStationShipmentsByStore = createAsyncThunk(
       );
     }
   },
+  {
+    condition: (arg, { getState }) => {
+      const isPrimitive = typeof arg === 'string' || typeof arg === 'number';
+      const forceRefresh = !isPrimitive && Boolean(arg?.forceRefresh);
+      if (forceRefresh) return true;
+      return getState().shipstation?.storeShipmentsStatus !== 'loading';
+    },
+  },
 );
 
 export const fetchShipStationCarriers = createAsyncThunk(
   'shipstation/fetchCarriers',
-  async (_, { rejectWithValue }) => {
+  async (arg = {}, { rejectWithValue }) => {
     try {
-      const response = await api.get('/shipstation/carriers');
+      const response = await api.get(
+        '/shipstation/carriers',
+        arg?.forceRefresh ? { params: { force: 'true' } } : undefined,
+      );
       return response.data?.data || [];
     } catch (error) {
       return rejectWithValue(extractError(error, 'Failed to fetch carriers'));
     }
+  },
+  {
+    condition: (arg, { getState }) => {
+      if (arg?.forceRefresh) return true;
+      const ss = getState().shipstation;
+      if (ss?.carriersStatus === 'loading') return false;
+      if (
+        ss?.carriers?.length > 0 &&
+        ss?.carriersFetchedAt &&
+        Date.now() - ss.carriersFetchedAt < METADATA_TTL_MS
+      ) {
+        return false;
+      }
+      return true;
+    },
   },
 );
 
@@ -150,8 +214,45 @@ export const fetchShipStationFreightProviders = createAsyncThunk(
   },
 );
 
-// Supports dispatch(fetchShipStationShipmentById('se-123'))
-// OR dispatch(fetchShipStationShipmentById({ shipmentId: 'se-123', forceRefresh: true }))
+export const syncShipStationOrders = createAsyncThunk(
+  'shipstation/syncOrders',
+  async (arg = {}, { rejectWithValue }) => {
+    try {
+      const force = Boolean(arg?.force);
+      const response = await api.post(
+        '/shipstation/sync-orders',
+        { force },
+        force ? { params: { force: 'true' } } : undefined,
+      );
+      return (
+        response.data?.data || {
+          checked: 0,
+          syncedCount: 0,
+          updatedOrders: [],
+        }
+      );
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to sync ShipStation order statuses'),
+      );
+    }
+  },
+  {
+    condition: (arg, { getState }) => {
+      const ss = getState().shipstation;
+      if (ss?.syncOrdersStatus === 'loading') return false;
+      if (arg?.force) return true;
+      if (
+        ss?.lastOrderSyncAt &&
+        Date.now() - ss.lastOrderSyncAt < SYNC_ORDERS_TTL_MS
+      ) {
+        return false;
+      }
+      return true;
+    },
+  },
+);
+
 export const fetchShipStationShipmentById = createAsyncThunk(
   'shipstation/fetchShipmentById',
   async (arg, { getState, rejectWithValue }) => {
@@ -169,7 +270,10 @@ export const fetchShipStationShipmentById = createAsyncThunk(
         return {
           shipmentId,
           shipment: cached,
+          synced: false,
+          syncedAction: null,
           syncedCancellation: false,
+          appliedDivisionTag: null,
           order: null,
           fromCache: true,
         };
@@ -184,7 +288,10 @@ export const fetchShipStationShipmentById = createAsyncThunk(
       return {
         shipmentId,
         shipment,
+        synced: Boolean(data.synced),
+        syncedAction: data.syncedAction || null,
         syncedCancellation: Boolean(data.syncedCancellation),
+        appliedDivisionTag: data.appliedDivisionTag || null,
         order: data.order || null,
         fromCache: false,
       };
@@ -394,9 +501,11 @@ export const cancelShipStationShipment = createAsyncThunk(
 
 const initialState = {
   warehouses: [],
+  warehousesFetchedAt: 0,
   stores: [],
   webhooks: [],
   carriers: [],
+  carriersFetchedAt: 0,
   packagesByCarrierId: {},
   rateShoppers: [],
   freightProviders: [],
@@ -409,12 +518,15 @@ const initialState = {
   rates: [],
   checkoutRates: [],
   lastLabel: null,
+  lastOrderSync: null,
+  lastOrderSyncAt: 0,
 
   warehousesStatus: 'idle',
   storesStatus: 'idle',
   webhooksStatus: 'idle',
   webhookActionStatus: 'idle',
   storeShipmentsStatus: 'idle',
+  syncOrdersStatus: 'idle',
   carriersStatus: 'idle',
   packagesStatus: 'idle',
   rateShoppersStatus: 'idle',
@@ -463,6 +575,7 @@ const shipStationSlice = createSlice({
     },
     invalidateShipStationShipmentCache: (state) => {
       state.shipmentsById = {};
+      state.lastOrderSyncAt = 0;
     },
     invalidateShipStationStoreShipmentsCache: (state) => {
       state.shipmentsByStoreId = {};
@@ -471,7 +584,6 @@ const shipStationSlice = createSlice({
   },
   extraReducers: (builder) => {
     builder
-      // --- Warehouses ---
       .addCase(fetchShipStationWarehouses.pending, (state) => {
         state.warehousesStatus = 'loading';
         state.error = null;
@@ -479,13 +591,13 @@ const shipStationSlice = createSlice({
       .addCase(fetchShipStationWarehouses.fulfilled, (state, action) => {
         state.warehousesStatus = 'succeeded';
         state.warehouses = action.payload;
+        state.warehousesFetchedAt = Date.now();
       })
       .addCase(fetchShipStationWarehouses.rejected, (state, action) => {
         state.warehousesStatus = 'failed';
         state.error = action.payload;
       })
 
-      // --- Stores ---
       .addCase(fetchShipStationStores.pending, (state) => {
         state.storesStatus = 'loading';
         state.error = null;
@@ -499,7 +611,6 @@ const shipStationSlice = createSlice({
         state.error = action.payload;
       })
 
-      // --- V2 Webhooks ---
       .addCase(fetchShipStationWebhooks.pending, (state) => {
         state.webhooksStatus = 'loading';
         state.error = null;
@@ -551,23 +662,40 @@ const shipStationSlice = createSlice({
         state.error = action.payload;
       })
 
-      // --- Shipments By Store ID ---
+      .addCase(syncShipStationOrders.pending, (state) => {
+        state.syncOrdersStatus = 'loading';
+      })
+      .addCase(syncShipStationOrders.fulfilled, (state, action) => {
+        state.syncOrdersStatus = 'succeeded';
+        state.lastOrderSync = action.payload;
+        state.lastOrderSyncAt = Date.now();
+        if ((action.payload?.syncedCount || 0) > 0) {
+          state.shipmentsById = {};
+        }
+      })
+      .addCase(syncShipStationOrders.rejected, (state) => {
+        state.syncOrdersStatus = 'failed';
+      })
+
       .addCase(fetchShipStationShipmentsByStore.pending, (state, action) => {
         const arg = action.meta.arg;
         const isPrimitive = typeof arg === 'string' || typeof arg === 'number';
         const storeId = String(
           isPrimitive ? arg : arg?.storeId || THOMAS_DAMBO_WOO_STORE_ID,
         ).trim();
+        const params = !isPrimitive && arg?.params ? arg.params : {};
+        const paramsKey = serializeParams(params);
         const forceRefresh = !isPrimitive && Boolean(arg?.forceRefresh);
-        const hasFilterParams =
-          !isPrimitive &&
-          arg?.params &&
-          Object.keys(arg.params).length > 0;
+        const cachedMeta = state.storeShipmentsMetaById[storeId];
+        const isFresh =
+          cachedMeta?.lastFetchedMs &&
+          Date.now() - cachedMeta.lastFetchedMs < STORE_SHIPMENTS_TTL_MS;
 
         if (
           forceRefresh ||
-          hasFilterParams ||
-          !Array.isArray(state.shipmentsByStoreId[storeId])
+          !isFresh ||
+          !Array.isArray(state.shipmentsByStoreId[storeId]) ||
+          cachedMeta?.paramsKey !== paramsKey
         ) {
           state.storeShipmentsStatus = 'loading';
         }
@@ -575,17 +703,19 @@ const shipStationSlice = createSlice({
       })
       .addCase(fetchShipStationShipmentsByStore.fulfilled, (state, action) => {
         state.storeShipmentsStatus = 'succeeded';
-        const { storeId, shipments, pagesFetched, fromCache } = action.payload;
+        const { storeId, paramsKey, shipments, pagesFetched, fromCache } =
+          action.payload;
 
         if (!fromCache) {
           state.shipmentsByStoreId[storeId] = shipments;
           state.storeShipmentsMetaById[storeId] = {
+            paramsKey,
             pagesFetched,
             count: shipments.length,
+            lastFetchedMs: Date.now(),
             lastFetchedAt: new Date().toISOString(),
           };
 
-          // Hydrate individual shipment lookup map
           shipments.forEach((s) => {
             const id = s?.shipment_id || s?.shipmentId;
             if (id) state.shipmentsById[id] = s;
@@ -597,7 +727,6 @@ const shipStationSlice = createSlice({
         state.error = action.payload;
       })
 
-      // --- Carriers ---
       .addCase(fetchShipStationCarriers.pending, (state) => {
         state.carriersStatus = 'loading';
         state.error = null;
@@ -605,13 +734,13 @@ const shipStationSlice = createSlice({
       .addCase(fetchShipStationCarriers.fulfilled, (state, action) => {
         state.carriersStatus = 'succeeded';
         state.carriers = action.payload;
+        state.carriersFetchedAt = Date.now();
       })
       .addCase(fetchShipStationCarriers.rejected, (state, action) => {
         state.carriersStatus = 'failed';
         state.error = action.payload;
       })
 
-      // --- Carrier Packages ---
       .addCase(fetchShipStationCarrierPackages.pending, (state) => {
         state.packagesStatus = 'loading';
         state.error = null;
@@ -626,7 +755,6 @@ const shipStationSlice = createSlice({
         state.error = action.payload;
       })
 
-      // --- Rate Shoppers ---
       .addCase(fetchShipStationRateShoppers.pending, (state) => {
         state.rateShoppersStatus = 'loading';
         state.error = null;
@@ -640,7 +768,6 @@ const shipStationSlice = createSlice({
         state.error = action.payload;
       })
 
-      // --- Freight Providers ---
       .addCase(fetchShipStationFreightProviders.pending, (state) => {
         state.freightProvidersStatus = 'loading';
         state.error = null;
@@ -654,7 +781,6 @@ const shipStationSlice = createSlice({
         state.error = action.payload;
       })
 
-      // --- Single Shipment By ID ---
       .addCase(fetchShipStationShipmentById.pending, (state, action) => {
         const arg = action.meta.arg;
         const shipmentId = typeof arg === 'string' ? arg : arg?.shipmentId;
@@ -678,7 +804,6 @@ const shipStationSlice = createSlice({
         state.error = action.payload;
       })
 
-      // --- Rates (Live / Shipment ID / Checkout) ---
       .addCase(fetchShipStationLiveRates.pending, (state) => {
         state.ratesStatus = 'loading';
         state.error = null;
@@ -716,7 +841,6 @@ const shipStationSlice = createSlice({
         state.error = action.payload;
       })
 
-      // --- Fulfillment Actions ---
       .addCase(createShipStationShipment.pending, (state) => {
         state.actionStatus = 'loading';
         state.error = null;
@@ -731,6 +855,7 @@ const shipStationSlice = createSlice({
         }
         state.shipmentsByStoreId = {};
         state.storeShipmentsMetaById = {};
+        state.lastOrderSyncAt = 0;
       })
       .addCase(createShipStationShipment.rejected, (state, action) => {
         state.actionStatus = 'failed';
@@ -751,6 +876,7 @@ const shipStationSlice = createSlice({
         }
         state.shipmentsByStoreId = {};
         state.storeShipmentsMetaById = {};
+        state.lastOrderSyncAt = 0;
       })
       .addCase(updateShipStationShipment.rejected, (state, action) => {
         state.actionStatus = 'failed';
@@ -768,6 +894,7 @@ const shipStationSlice = createSlice({
         if (shipmentId) delete state.shipmentsById[shipmentId];
         state.shipmentsByStoreId = {};
         state.storeShipmentsMetaById = {};
+        state.lastOrderSyncAt = 0;
       })
       .addCase(generateShipStationLabel.rejected, (state, action) => {
         state.actionStatus = 'failed';
@@ -798,6 +925,7 @@ const shipStationSlice = createSlice({
         if (shipmentId) delete state.shipmentsById[shipmentId];
         state.shipmentsByStoreId = {};
         state.storeShipmentsMetaById = {};
+        state.lastOrderSyncAt = 0;
       })
       .addCase(voidShipStationLabel.rejected, (state, action) => {
         state.actionStatus = 'failed';
@@ -814,6 +942,7 @@ const shipStationSlice = createSlice({
         state.shipmentsById = {};
         state.shipmentsByStoreId = {};
         state.storeShipmentsMetaById = {};
+        state.lastOrderSyncAt = 0;
       })
       .addCase(cancelShipStationShipment.rejected, (state, action) => {
         state.actionStatus = 'failed';
