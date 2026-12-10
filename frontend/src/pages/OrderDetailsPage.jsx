@@ -61,16 +61,36 @@ import LifecycleTimestampsPanel, {
 
 const generateLocalId = () => `loc_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 const isMongoObjectId = (val) => /^[0-9a-fA-F]{24}$/.test(String(val || ''));
+const normalizeSsId = (id) => String(id || '').trim().replace(/^se-/i, '');
 
-// Helper to match both native COBRA SKU and NetSuite corporateSku
-const findMatchingInventoryItem = (inventoryData, sku) => {
+const parsePositiveNum = (...candidates) => {
+  for (const val of candidates) {
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return 0;
+};
+
+// Matches native COBRA SKU, NetSuite corporateSku, productCode, or itemCode (preferring the order's customer)
+const findMatchingInventoryItem = (inventoryData, sku, customerId = null) => {
   if (!sku || !Array.isArray(inventoryData)) return null;
   const normalized = String(sku).trim().toLowerCase();
-  return inventoryData.find(
-    (inv) =>
-      String(inv.sku || '').trim().toLowerCase() === normalized ||
-      String(inv.corporateSku || '').trim().toLowerCase() === normalized
-  );
+
+  const matchesSku = (inv) =>
+    [inv?.sku, inv?.corporateSku, inv?.productCode, inv?.itemCode].some(
+      (code) => String(code || '').trim().toLowerCase() === normalized
+    );
+
+  if (customerId) {
+    const exactCustomerMatch = inventoryData.find(
+      (inv) =>
+        matchesSku(inv) &&
+        String(inv?.customer?._id || inv?.customer || '') === String(customerId)
+    );
+    if (exactCustomerMatch) return exactCustomerMatch;
+  }
+
+  return inventoryData.find(matchesSku) || null;
 };
 
 // Derive default package dimensions (in inches) from matched inventory item dimensions
@@ -162,12 +182,23 @@ export default function OrderDetailsPage() {
 
   const [orderStatus, setOrderStatus] = useState('New');
   const [selectedUserId, setSelectedUserId] = useState('');
-  const [shipping, setShipping] = useState({ carrierId: '', carrierType: '', serviceCode: '', trackingNumber: '', shippingCost: 0, shipStationId: '' });
+  const [shipping, setShipping] = useState({
+    carrierId: '',
+    carrierType: '',
+    serviceCode: '',
+    trackingNumber: '',
+    shippingCost: 0,
+    shipStationId: '',
+    serviceName: '',
+    accountName: '',
+    packageType: '',
+  });
 
   // State Initialization
   const [address, setAddress] = useState({ name: '', companyName: '', email: '', phone: '', street: '', line2: '', city: '', state: '', zip: '', country: '' });
   const [items, setItems] = useState([]);
   const [notes, setNotes] = useState('');
+  const [manualAdjustmentOz, setManualAdjustmentOz] = useState(0);
 
   // --- Lifecycle Timestamp States ---
   const [shipmentCreatedAt, setShipmentCreatedAt] = useState('');
@@ -202,7 +233,11 @@ export default function OrderDetailsPage() {
   const [warehouses, setWarehouses] = useState([]);
   const [isLoadingWarehouses, setIsLoadingWarehouses] = useState(false);
 
-  const [fulfillmentData, setFulfillmentData] = useState({ shipFromId: '', isResidential: false });
+  const [fulfillmentData, setFulfillmentData] = useState({
+    shipFromId: '',
+    isResidential: false,
+    confirmation: 'none',
+  });
 
   const [packages, setPackages] = useState([
     { id: generateLocalId(), packageCode: 'package', weightInOunces: 16, length: 10, width: 10, height: 10 }
@@ -212,6 +247,9 @@ export default function OrderDetailsPage() {
   useEffect(() => {
     latestOrderRef.current = currentOrder;
   }, [currentOrder]);
+
+  // Preserves friendly Rate Browser labels & quoted cost across fetchOrderById / inventoryData re-hydrations
+  const selectedRateMetaRef = useRef(null);
 
   const isSyncingInFlightRef = useRef(false);
 
@@ -279,21 +317,23 @@ export default function OrderDetailsPage() {
     }
   };
 
-  // For NetSuite/WooCommerce orders, keep shippingCost at 0 until a label is active
+  // For NetSuite/WooCommerce orders, keep shippingCost at 0 until a label is active or rate is explicitly selected
   const effectiveShippingCost =
-    (isNetSuiteOrder || isWooCommerceOrder) && !isLabelPurchased
+    (isNetSuiteOrder || isWooCommerceOrder) && !isLabelPurchased && !shipping.serviceName
       ? 0
       : Number(shipping.shippingCost || 0);
 
-  // --- TOP LEVEL CALCULATIONS ---
+  // --- SINGLE SOURCE OF TRUTH FOR WEIGHT (packages is canonical) ---
   const derivedItemWeightOz = items.reduce((acc, item) => acc + (Number(item.weight) * Number(item.qty)), 0);
   const totalPackageWeightOz = packages.reduce((acc, pkg) => acc + Number(pkg.weightInOunces || 0), 0);
-  const isWeightMismatched = Math.abs(derivedItemWeightOz - totalPackageWeightOz) > 1;
+  const finalPayloadWeightOz =
+    totalPackageWeightOz > 0
+      ? Number(totalPackageWeightOz.toFixed(2))
+      : Number((derivedItemWeightOz + manualAdjustmentOz).toFixed(2));
+  const isWeightMismatched =
+    derivedItemWeightOz > 0 && Math.abs(derivedItemWeightOz - totalPackageWeightOz) > 1;
 
-  // Manual Adjustment Processing
-  const manualAdjustmentOz = Number(currentOrder?.shippingDetails?.manuallyAdjustedWeightOunces || 0);
-  const finalPayloadWeightOz = derivedItemWeightOz > 0 ? (derivedItemWeightOz + manualAdjustmentOz) : totalPackageWeightOz;
-
+  const orderCustomerId = currentOrder?.customer?._id || currentOrder?.customer || null;
   const orderUserId = currentOrder?.user?._id || currentOrder?.user;
   const orderCreator = useMemo(() => {
     if (!orderUserId || usersData.length === 0) return null;
@@ -304,13 +344,29 @@ export default function OrderDetailsPage() {
     ? (orderCreator.name || orderCreator.firstName || orderCreator.email)
     : (isNetSuiteOrder ? 'NetSuite Import' : isWooCommerceOrder ? 'WooCommerce Import' : null);
 
-  // Helper to build a consistent shippingDetails payload (preserves carrierId & shipStationId)
+  // Live shipping address payload helper (ensures Rate Browser, Save, Create Shipment & Label all send identical ship_to)
+  const buildLiveShippingAddressPayload = () => ({
+    recipientName: address.name,
+    companyName: address.companyName,
+    email: address.email,
+    phone: address.phone,
+    line1: address.street,
+    line2: address.line2,
+    city: address.city,
+    state: address.state.toUpperCase().trim(),
+    zip: address.zip,
+    country: address.country,
+  });
+
+  // Helper to build a consistent shippingDetails payload (clears stale carrierId if Rate Browser picked another account)
   const buildShippingDetailsPayload = (pkgs, overrides = {}) => ({
     ...currentOrder.shippingDetails,
-    ...(isMongoObjectId(shipping.carrierId) ? { carrierId: shipping.carrierId } : {}),
+    carrierId: isMongoObjectId(shipping.carrierId) ? shipping.carrierId : null,
     carrierType: shipping.carrierType,
     serviceCode: shipping.serviceCode,
-    shipStationId: shipping.shipStationId || currentOrder.shippingDetails?.shipStationId || '',
+    serviceName: shipping.serviceName || '',
+    accountName: shipping.accountName || '',
+    shipStationId: shipping.shipStationId || '',
     trackingNumber: shipping.trackingNumber,
     shippingCost: effectiveShippingCost,
     cartoons: Number(cartoonsCount) || 0,
@@ -452,6 +508,27 @@ export default function OrderDetailsPage() {
     [dispatch, applyOrderTimestamps]
   );
 
+  // Hydrate missing shipStationId, residential indicator & confirmation from the live ShipStation shipment
+  useEffect(() => {
+    if (!liveShipStationShipment) return;
+    const ssCarrierId = liveShipStationShipment.carrier_id || '';
+    if (ssCarrierId) {
+      setShipping((prev) =>
+        prev.shipStationId ? prev : { ...prev, shipStationId: ssCarrierId }
+      );
+    }
+    const resInd = String(
+      liveShipStationShipment?.ship_to?.address_residential_indicator || ''
+    ).toLowerCase();
+    const ssConf = liveShipStationShipment?.confirmation || '';
+
+    setFulfillmentData((prev) => ({
+      ...prev,
+      ...(resInd === 'yes' ? { isResidential: true } : {}),
+      ...(ssConf && prev.confirmation === 'none' ? { confirmation: ssConf } : {}),
+    }));
+  }, [liveShipStationShipment]);
+
   useEffect(() => {
     const customerId = currentOrder?.customer?._id || currentOrder?.customer;
     if (customerId) {
@@ -536,6 +613,7 @@ export default function OrderDetailsPage() {
   useEffect(() => {
     setNetSuiteSyncState({ synced: false, error: null });
     setPurchasedLabelId(null);
+    selectedRateMetaRef.current = null;
     if (isValidMongoId) dispatch(fetchOrderById(id));
     return () => {
       dispatch(clearCurrentOrder());
@@ -578,7 +656,7 @@ export default function OrderDetailsPage() {
 
         setWarehouses(fetchedWarehouses);
         if (fetchedWarehouses.length > 0) {
-          setFulfillmentData(p => ({ ...p, shipFromId: fetchedWarehouses[0].warehouse_id }));
+          setFulfillmentData(p => ({ ...p, shipFromId: p.shipFromId || fetchedWarehouses[0].warehouse_id }));
         }
       } catch (err) {
         console.warn("ShipStation API Error:", err);
@@ -606,6 +684,7 @@ export default function OrderDetailsPage() {
       setSelectedUserId(currentOrder.user?._id || currentOrder.user || '');
       setCartoonsCount(currentOrder.shippingDetails?.cartoons || 0);
       setPalletsCount(currentOrder.shippingDetails?.pallets || 0);
+      setManualAdjustmentOz(Number(currentOrder.shippingDetails?.manuallyAdjustedWeightOunces || 0));
       setIsRushOrder(currentOrder.isRushOrder || false);
 
       // --- Map Timestamps to Local UI Inputs ---
@@ -614,16 +693,50 @@ export default function OrderDetailsPage() {
       setDeliveredAt(formatDatetimeLocal(currentOrder.deliveredAt));
       setCancelledAt(formatDatetimeLocal(currentOrder.cancelledAt));
 
+      const dbServiceCode = currentOrder.shippingDetails?.serviceCode || '';
+      const dbShipStationId = currentOrder.shippingDetails?.shipStationId || '';
+      const cachedMeta = selectedRateMetaRef.current;
+      const matchesCachedSelection =
+        cachedMeta &&
+        String(cachedMeta.orderId) === String(currentOrder._id) &&
+        cachedMeta.serviceCode === dbServiceCode &&
+        (!dbShipStationId ||
+          !cachedMeta.shipStationId ||
+          normalizeSsId(cachedMeta.shipStationId) === normalizeSsId(dbShipStationId));
+
+      const resolvedServiceName =
+        currentOrder.shippingDetails?.serviceName ||
+        (matchesCachedSelection ? cachedMeta.serviceName : '') ||
+        '';
+      const resolvedAccountName =
+        currentOrder.shippingDetails?.accountName ||
+        (matchesCachedSelection ? cachedMeta.accountName : '') ||
+        '';
+      const resolvedPackageType =
+        currentOrder.shippingDetails?.packages?.[0]?.packageCode ||
+        (matchesCachedSelection ? cachedMeta.packageType : '') ||
+        '';
+
+      const dbShippingCost = Number(currentOrder.shippingDetails?.shippingCost || 0);
+      const resolvedShippingCost =
+        orderIsExternal && !orderHasLabel && !resolvedServiceName
+          ? 0
+          : dbShippingCost > 0
+            ? dbShippingCost
+            : matchesCachedSelection && Number(cachedMeta.shippingCost) > 0
+              ? Number(cachedMeta.shippingCost)
+              : 0;
+
       setShipping({
         carrierId: currentOrder.shippingDetails?.carrierId?._id || currentOrder.shippingDetails?.carrierId || '',
         carrierType: currentOrder.shippingDetails?.carrierType || '',
-        serviceCode: currentOrder.shippingDetails?.serviceCode || '',
+        serviceCode: dbServiceCode,
         trackingNumber: currentOrder.shippingDetails?.trackingNumber || '',
-        shippingCost:
-          orderIsExternal && !orderHasLabel
-            ? 0
-            : currentOrder.shippingDetails?.shippingCost || 0,
-        shipStationId: currentOrder.shippingDetails?.shipStationId || ''
+        shippingCost: resolvedShippingCost,
+        shipStationId: dbShipStationId || (matchesCachedSelection ? cachedMeta.shipStationId : ''),
+        serviceName: resolvedServiceName,
+        accountName: resolvedAccountName,
+        packageType: resolvedPackageType,
       });
 
       setAddress({
@@ -641,8 +754,10 @@ export default function OrderDetailsPage() {
 
       setNotes(currentOrder.notes || '');
 
+      const orderCustId = currentOrder.customer?._id || currentOrder.customer || null;
+
       const mappedItems = currentOrder.items?.map((i) => {
-        const matchedStock = findMatchingInventoryItem(inventoryData, i.sku);
+        const matchedStock = findMatchingInventoryItem(inventoryData, i.sku, orderCustId);
         return {
           id: generateLocalId(),
           name: i.name,
@@ -650,25 +765,79 @@ export default function OrderDetailsPage() {
           qty: i.quantity,
           price: i.unitPrice,
           weight: matchedStock?.weight ?? i.weight ?? 0,
-          length: matchedStock?.length ?? i.length ?? 0,
-          width: matchedStock?.width ?? i.width ?? 0,
-          height: matchedStock?.height ?? i.height ?? 0,
+          length: parsePositiveNum(
+            matchedStock?.length,
+            matchedStock?.dimensions?.length,
+            matchedStock?.packageDimensions?.length,
+            matchedStock?.shippingDimensions?.length,
+            matchedStock?.itemLength,
+            i.length,
+            i.dimensions?.length
+          ),
+          width: parsePositiveNum(
+            matchedStock?.width,
+            matchedStock?.dimensions?.width,
+            matchedStock?.packageDimensions?.width,
+            matchedStock?.shippingDimensions?.width,
+            matchedStock?.itemWidth,
+            i.width,
+            i.dimensions?.width
+          ),
+          height: parsePositiveNum(
+            matchedStock?.height,
+            matchedStock?.dimensions?.height,
+            matchedStock?.packageDimensions?.height,
+            matchedStock?.shippingDimensions?.height,
+            matchedStock?.itemHeight,
+            i.height,
+            i.dimensions?.height
+          ),
         };
       }) || [];
 
       setItems(mappedItems);
 
       const defaultDims = deriveDefaultPackageDimensions(mappedItems);
+      const hasInventoryDims = mappedItems.some(
+        (m) => Number(m.length) > 0 || Number(m.width) > 0 || Number(m.height) > 0
+      );
+      const hasActiveShipment = Boolean(
+        currentOrder?.shipstationDetails?.orderId &&
+          String(currentOrder?.shipstationDetails?.orderStatus || '').toLowerCase() !== 'cancelled'
+      );
 
       if (currentOrder.shippingDetails?.packages && currentOrder.shippingDetails.packages.length > 0) {
-        setPackages(currentOrder.shippingDetails.packages.map(p => ({
-          id: generateLocalId(),
-          packageCode: p.packageCode || 'package',
-          weightInOunces: p.weightInOunces || 16,
-          length: Number(p.length) > 0 ? Number(p.length) : defaultDims.length,
-          width: Number(p.width) > 0 ? Number(p.width) : defaultDims.width,
-          height: Number(p.height) > 0 ? Number(p.height) : defaultDims.height,
-        })));
+        const pkgCount = currentOrder.shippingDetails.packages.length;
+        const fallbackSingleOz =
+          Number(currentOrder.shippingDetails?.totalWeightOunces) ||
+          mappedItems.reduce((acc, item) => acc + (Number(item.weight) * Number(item.qty)), 0) ||
+          16;
+
+        setPackages(
+          currentOrder.shippingDetails.packages.map((p) => {
+            const pL = Number(p.length) || 0;
+            const pW = Number(p.width) || 0;
+            const pH = Number(p.height) || 0;
+            const isPlaceholder = pL === 10 && pW === 10 && pH === 10;
+            const shouldUseInventoryDims =
+              hasInventoryDims &&
+              pkgCount === 1 &&
+              !hasActiveShipment &&
+              isPlaceholder;
+
+            return {
+              id: generateLocalId(),
+              packageCode: p.packageCode || 'package',
+              weightInOunces:
+                Number(p.weightInOunces) > 0
+                  ? Number(p.weightInOunces)
+                  : (pkgCount === 1 ? fallbackSingleOz : 16),
+              length: shouldUseInventoryDims ? defaultDims.length : (pL > 0 ? pL : defaultDims.length),
+              width: shouldUseInventoryDims ? defaultDims.width : (pW > 0 ? pW : defaultDims.width),
+              height: shouldUseInventoryDims ? defaultDims.height : (pH > 0 ? pH : defaultDims.height),
+            };
+          })
+        );
       } else {
         const calculatedOz = currentOrder.shippingDetails?.totalWeightOunces || mappedItems.reduce((acc, item) => acc + (Number(item.weight) * Number(item.qty)), 0);
         setPackages([{
@@ -789,7 +958,9 @@ export default function OrderDetailsPage() {
     newPallets,
     newDimensions = null
   ) => {
-    const newManualAdjustment = derivedItemWeightOz > 0 ? (newTotalWeightOz - derivedItemWeightOz) : 0;
+    const newManualAdjustment = derivedItemWeightOz > 0
+      ? Number((newTotalWeightOz - derivedItemWeightOz).toFixed(2))
+      : 0;
     const defaultDims = deriveDefaultPackageDimensions(items);
 
     const resolvedLength =
@@ -832,6 +1003,7 @@ export default function OrderDetailsPage() {
     setPackages(currentPkgs);
     setCartoonsCount(newCartons);
     setPalletsCount(newPallets);
+    setManualAdjustmentOz(newManualAdjustment);
 
     const payload = {
       shippingDetails: buildShippingDetailsPayload(currentPkgs, {
@@ -873,7 +1045,7 @@ export default function OrderDetailsPage() {
       doc.text(`Date Printed: ${new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}`, 14, 33);
 
       const pickingRows = items.map(item => {
-        const invItem = findMatchingInventoryItem(inventoryData, item.sku);
+        const invItem = findMatchingInventoryItem(inventoryData, item.sku, orderCustomerId);
         let locationStr = '';
         if (invItem?.locations && Array.isArray(invItem.locations) && invItem.locations.length > 0) {
           locationStr = invItem.locations.map(loc => loc.designation || loc.name || '').filter(Boolean).join(', ');
@@ -1094,7 +1266,7 @@ export default function OrderDetailsPage() {
         const newQty = Number(currentItem.qty);
 
         if (newQty !== originalQty) {
-          const matchedStockItem = findMatchingInventoryItem(inventoryData, currentItem.sku);
+          const matchedStockItem = findMatchingInventoryItem(inventoryData, currentItem.sku, orderCustomerId);
           if (matchedStockItem) {
             const currentStock = Number(matchedStockItem.available) || 0;
             const diff = newQty - originalQty;
@@ -1113,7 +1285,7 @@ export default function OrderDetailsPage() {
       for (const originalItem of originalItems) {
         const stillExists = items.find(i => i.sku === originalItem.sku);
         if (!stillExists) {
-          const matchedStockItem = findMatchingInventoryItem(inventoryData, originalItem.sku);
+          const matchedStockItem = findMatchingInventoryItem(inventoryData, originalItem.sku, orderCustomerId);
           if (matchedStockItem) {
             const currentStock = Number(matchedStockItem.available) || 0;
             const restoredStockLevel = currentStock + Number(originalItem.quantity);
@@ -1138,14 +1310,9 @@ export default function OrderDetailsPage() {
       return;
     }
 
-    let payloadPackages = [...packages];
-    if (payloadPackages.length === 1 && derivedItemWeightOz > 0 && manualAdjustmentOz === 0) {
-      payloadPackages[0] = { ...payloadPackages[0], weightInOunces: derivedItemWeightOz };
-      setPackages(payloadPackages);
-    } else if (payloadPackages.length === 1 && derivedItemWeightOz > 0 && manualAdjustmentOz !== 0) {
-      payloadPackages[0] = { ...payloadPackages[0], weightInOunces: finalPayloadWeightOz };
-      setPackages(payloadPackages);
-    }
+    // Preserve exact user/Rate Browser package weights without reverting to derivedItemWeightOz
+    const payloadPackages = [...packages];
+    const liveShippingAddress = buildLiveShippingAddressPayload();
 
     const payload = {
       status: orderStatus,
@@ -1155,18 +1322,7 @@ export default function OrderDetailsPage() {
       ...buildLifecycleTimestampPayload(),
 
       notes: notes,
-      shippingAddress: {
-        recipientName: address.name,
-        companyName: address.companyName,
-        email: address.email,
-        phone: address.phone,
-        line1: address.street,
-        line2: address.line2,
-        city: address.city,
-        state: address.state.toUpperCase().trim(),
-        zip: address.zip,
-        country: address.country
-      },
+      shippingAddress: liveShippingAddress,
       shippingDetails: buildShippingDetailsPayload(payloadPackages),
       processingFees: processingFeesPreview,
       items: items.map(item => ({
@@ -1201,6 +1357,11 @@ export default function OrderDetailsPage() {
               height: Number(p.height) || 10,
             })),
             isResidential: fulfillmentData.isResidential,
+            shipFromId: fulfillmentData.shipFromId,
+            confirmation: fulfillmentData.confirmation || 'none',
+            shippingAddress: liveShippingAddress,
+            carrierId: shipping.carrierId,
+            shipStationId: shipping.shipStationId,
             carrierCode: shipping.carrierType,
             serviceCode: shipping.serviceCode,
             cartoons: Number(cartoonsCount) || 0,
@@ -1267,18 +1428,7 @@ export default function OrderDetailsPage() {
       ...buildLifecycleTimestampPayload({ cancelledAt: nowIso }),
 
       notes: notes,
-      shippingAddress: {
-        recipientName: address.name,
-        companyName: address.companyName,
-        email: address.email,
-        phone: address.phone,
-        line1: address.street,
-        line2: address.line2,
-        city: address.city,
-        state: address.state.toUpperCase().trim(),
-        zip: address.zip,
-        country: address.country
-      },
+      shippingAddress: buildLiveShippingAddressPayload(),
       shippingDetails: buildShippingDetailsPayload(packages),
       processingFees: processingFeesPreview,
       items: items.map(item => ({
@@ -1331,12 +1481,15 @@ export default function OrderDetailsPage() {
 
   const handleCreateShipmentSubmit = async (modalCartoonsCount) => {
     if (orderStatus !== 'Picked') return toast.warning("Order status must be 'Picked' before you can create a shipment.");
-    if (!shipping.carrierType || !shipping.serviceCode) return toast.warning("Please configure shipping carrier and service code on the order.");
+    if ((!shipping.carrierType && !shipping.shipStationId) || !shipping.serviceCode) {
+      return toast.warning("Please configure shipping carrier and service code on the order.");
+    }
     if (!fulfillmentData.shipFromId) return toast.warning("Please select a Ship From warehouse location.");
 
     setIsCreatingShipment(true);
 
     const activeCartons = Number(modalCartoonsCount) || Number(cartoonsCount) || 0;
+    const liveShippingAddress = buildLiveShippingAddressPayload();
 
     // 1. Prepare ShipStation Payload
     const shipstationPayload = {
@@ -1348,6 +1501,11 @@ export default function OrderDetailsPage() {
         height: Number(p.height)
       })),
       isResidential: fulfillmentData.isResidential,
+      shipFromId: fulfillmentData.shipFromId,
+      confirmation: fulfillmentData.confirmation || 'none',
+      shippingAddress: liveShippingAddress,
+      carrierId: shipping.carrierId,
+      shipStationId: shipping.shipStationId,
       carrierCode: shipping.carrierType,
       serviceCode: shipping.serviceCode,
       cartoons: activeCartons,
@@ -1363,6 +1521,7 @@ export default function OrderDetailsPage() {
       shipmentCreatedAt: shipmentCreatedAt
         ? new Date(shipmentCreatedAt).toISOString()
         : new Date().toISOString(),
+      shippingAddress: liveShippingAddress,
       shippingDetails: buildShippingDetailsPayload(packages, {
         cartoons: activeCartons,
         pallets: Number(palletsCount) || 0,
@@ -1434,9 +1593,16 @@ export default function OrderDetailsPage() {
     if (!fulfillmentData.shipFromId) return toast.warning("Please select a Ship From warehouse location.");
 
     setIsGeneratingLabel(true);
+    const liveShippingAddress = buildLiveShippingAddressPayload();
+
     const payload = {
       isResidential: fulfillmentData.isResidential,
       shipFromId: fulfillmentData.shipFromId,
+      confirmation: fulfillmentData.confirmation || 'none',
+      shippingAddress: liveShippingAddress,
+      quotedShippingCost: Number(shipping.shippingCost || 0),
+      carrierId: shipping.carrierId,
+      shipStationId: shipping.shipStationId,
       packages: packages.map(p => ({
         packageCode: p.packageCode || 'package',
         weightInOunces: Number(p.weightInOunces),
@@ -1506,7 +1672,7 @@ export default function OrderDetailsPage() {
         response.shippingCost ??
         0;
 
-      // Unlock shipping cost display immediately with the live rate fetched from ShipStation
+      // Unlock shipping cost display immediately with the live rate billed by ShipStation
       setPurchasedLabelId(returnedLabelId);
       setShipping(prev => ({
         ...prev,
@@ -1532,6 +1698,15 @@ export default function OrderDetailsPage() {
         toast.warning('Label Purchased, but failed to automatically download.', {
           description: 'Try downloading manually using the button below.'
         });
+      }
+
+      // Surface any carrier rate delta if billed amount differs from quoted estimate
+      if (Math.abs(Number(response.costDelta || 0)) >= 0.01) {
+        toast.info(
+          `Carrier billed $${Number(returnedShippingCost).toFixed(2)} (quoted $${Number(
+            response.quotedShippingCost,
+          ).toFixed(2)}).`,
+        );
       }
 
       // Surface server-side NetSuite fulfillment sync result
@@ -1783,6 +1958,8 @@ export default function OrderDetailsPage() {
         onWeightChange={handleWeightChange}
         cartoonsCount={cartoonsCount}
         setCartoonsCount={setCartoonsCount}
+        items={items}
+        inventoryData={inventoryData}
       />
 
       <LabelDrawer
@@ -1802,6 +1979,9 @@ export default function OrderDetailsPage() {
         isDownloadingLabel={isDownloadingLabel}
         handleVoidLabel={handleVoidLabel}
         isVoidingLabel={isVoidingLabel}
+        shipping={shipping}
+        packages={packages}
+        totalWeightOz={finalPayloadWeightOz}
       />
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 items-start mt-2">
@@ -1909,6 +2089,53 @@ export default function OrderDetailsPage() {
               carriersData={carriersData}
               freightProvidersData={freightProvidersData}
               shipmentId={isShipmentCreated ? (currentOrder?.shipstationDetails?.orderId || '') : ''}
+              orderId={currentOrder?._id}
+              orderNumber={currentOrder?.orderNumber}
+              address={address}
+              warehouses={warehouses}
+              selectedShipFromId={fulfillmentData.shipFromId}
+              isResidential={fulfillmentData.isResidential}
+              confirmation={fulfillmentData.confirmation}
+              onRateApplied={(rateMeta) => {
+                selectedRateMetaRef.current = {
+                  orderId: currentOrder?._id,
+                  ...rateMeta,
+                };
+              }}
+              onUpdateFulfillmentData={(patch) =>
+                setFulfillmentData((prev) => ({ ...prev, ...patch }))
+              }
+              onApplyRateConfig={(configUsed) => {
+                if (!configUsed) return;
+
+                if (configUsed.postalCode || configUsed.country) {
+                  setAddress((prev) => ({
+                    ...prev,
+                    ...(configUsed.postalCode ? { zip: configUsed.postalCode } : {}),
+                    ...(configUsed.country ? { country: configUsed.country } : {}),
+                  }));
+                }
+
+                if (Array.isArray(configUsed.packages) && configUsed.packages.length > 0) {
+                  setPackages((prev) =>
+                    configUsed.packages.map((cfgPkg, idx) => ({
+                      id: prev[idx]?.id || generateLocalId(),
+                      packageCode: cfgPkg.packageCode || 'package',
+                      weightInOunces: Number(cfgPkg.weightInOunces) || 16,
+                      length: Number(cfgPkg.length) || prev[idx]?.length || 10,
+                      width: Number(cfgPkg.width) || prev[idx]?.width || 10,
+                      height: Number(cfgPkg.height) || prev[idx]?.height || 10,
+                    })),
+                  );
+                  const newTotalOz = configUsed.packages.reduce(
+                    (sum, p) => sum + (Number(p.weightInOunces) || 0),
+                    0,
+                  );
+                  if (derivedItemWeightOz > 0) {
+                    setManualAdjustmentOz(Number((newTotalOz - derivedItemWeightOz).toFixed(2)));
+                  }
+                }
+              }}
               handleDirectSaveMetrics={handleDirectSaveMetrics}
               manuallyAdjustedWeightOunces={manualAdjustmentOz}
             />

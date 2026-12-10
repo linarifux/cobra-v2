@@ -46,6 +46,11 @@ let lastBatchSyncResult = null;
 let lastBatchSyncAt = 0;
 const BATCH_SYNC_COOLDOWN_MS = 20 * 1000;
 
+const escapeRegex = (str) =>
+  String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const getTodayDateStr = () => new Date().toISOString().split("T")[0];
+
 // Bounded concurrency helper to prevent ShipStation 429 bursts
 const runWithConcurrency = async (items, limit, worker) => {
   if (!Array.isArray(items) || items.length === 0) return [];
@@ -127,33 +132,282 @@ const getMIKROShipFrom = () => ({
   address_residential_indicator: "no",
 });
 
-// --- HELPER: Map Frontend Packages to ShipStation Format ---
-const mapPackages = (packages, totalWeightInOunces = 16) => {
+// --- HELPER: Ensure ShipStation IDs have the required `se-` prefix ---
+const formatShipStationId = (id) => {
+  const cleaned = String(id || "").trim();
+  if (!cleaned) return "";
+  return /^se-/i.test(cleaned) ? cleaned : `se-${cleaned}`;
+};
+
+// --- HELPER: Map Frontend Packages to ShipStation Format (preserves exact decimal ounces) ---
+const mapPackages = (
+  packages,
+  totalWeightInOunces = 16,
+  { omitInvalidDims = false } = {},
+) => {
+  const cleanOz = (val) => {
+    const num = Number(val);
+    return Number.isFinite(num) && num > 0 ? Number(num.toFixed(2)) : 16;
+  };
+
   if (packages && packages.length > 0) {
-    return packages.map((pkg) => ({
-      package_code: pkg.packageCode || "package",
-      weight: {
-        value: pkg.weightInOunces > 0 ? Math.ceil(pkg.weightInOunces) : 16,
-        unit: "ounce",
-      },
-      dimensions: {
-        unit: "inch",
-        length: Number(pkg.length),
-        width: Number(pkg.width),
-        height: Number(pkg.height),
-      },
-    }));
+    return packages.map((pkg) => {
+      const length = Number(pkg.length);
+      const width = Number(pkg.width);
+      const height = Number(pkg.height);
+      const hasValidDims =
+        Number.isFinite(length) &&
+        length > 0 &&
+        Number.isFinite(width) &&
+        width > 0 &&
+        Number.isFinite(height) &&
+        height > 0;
+
+      const mapped = {
+        weight: {
+          value: cleanOz(pkg.weightInOunces),
+          unit: "ounce",
+        },
+      };
+
+      const pkgCode = String(pkg.packageCode || "").trim();
+      if (pkgCode && pkgCode !== "all") {
+        mapped.package_code = pkgCode;
+      }
+
+      if (hasValidDims) {
+        mapped.dimensions = {
+          unit: "inch",
+          length: Number(length.toFixed(2)),
+          width: Number(width.toFixed(2)),
+          height: Number(height.toFixed(2)),
+        };
+      } else if (!omitInvalidDims) {
+        mapped.dimensions = { unit: "inch", length: 10, width: 10, height: 10 };
+      }
+
+      return mapped;
+    });
   }
+
   return [
     {
       package_code: "package",
       weight: {
-        value: totalWeightInOunces > 0 ? Math.ceil(totalWeightInOunces) : 16,
+        value: cleanOz(totalWeightInOunces),
         unit: "ounce",
       },
       dimensions: { unit: "inch", length: 10, width: 10, height: 10 },
     },
   ];
+};
+
+// --- HELPER: Resolve Ship From Address from Selected Warehouse or MI-KRO Default ---
+const resolveShipFromAddress = async (warehouseId) => {
+  if (!warehouseId) return getMIKROShipFrom();
+  try {
+    const raw = await getWarehouses();
+    const list = Array.isArray(raw) ? raw : raw?.warehouses || [];
+    const matched = list.find(
+      (w) => String(w?.warehouse_id || "") === String(warehouseId),
+    );
+    const origin = matched?.origin_address;
+    if (origin && origin.postal_code && origin.city_locality) {
+      return {
+        name: origin.name || matched.name || "MI-KRO Industries",
+        company_name: origin.company_name || matched.name || "MI-KRO Industries",
+        address_line1: origin.address_line1 || "1509 RT 38",
+        address_line2: origin.address_line2 || "",
+        city_locality: origin.city_locality,
+        state_province: origin.state_province || "",
+        postal_code: origin.postal_code,
+        country_code: normalizeCountry(origin.country_code || "US"),
+        phone: origin.phone || "6096940521",
+        address_residential_indicator:
+          origin.address_residential_indicator || "no",
+      };
+    }
+  } catch {
+    // Fall back to default MI-KRO address
+  }
+  return getMIKROShipFrom();
+};
+
+// --- HELPER: Resolve Exact ShipStation Carrier ID (`se-...`) Case-Insensitively ---
+const resolveCarrierForShipment = async ({
+  shipStationId = "",
+  carrierId = "",
+  carrierType = "",
+  divisionId = null,
+  existingShipmentCarrierId = "",
+  existingShipmentCarrierCode = "",
+}) => {
+  const explicitSsId = formatShipStationId(shipStationId);
+  const rawExplicitNoPrefix = explicitSsId.replace(/^se-/i, "");
+  let matchedDoc = null;
+
+  // 1. Match by explicit Mongo carrierId if valid and consistent with explicit shipStationId
+  if (/^[0-9a-fA-F]{24}$/.test(String(carrierId || ""))) {
+    const byId = await Carrier.findById(carrierId).lean();
+    if (byId) {
+      const docSsId = formatShipStationId(byId.shipStationId);
+      if (!explicitSsId || docSsId === explicitSsId) {
+        matchedDoc = byId;
+      }
+    }
+  }
+
+  // 2. Match by explicit ShipStation carrier ID (`se-...`), preferring the order's division
+  if (!matchedDoc && explicitSsId) {
+    const ssVariants = [explicitSsId, rawExplicitNoPrefix].filter(Boolean);
+    if (divisionId) {
+      matchedDoc = await Carrier.findOne({
+        division: divisionId,
+        shipStationId: { $in: ssVariants },
+      }).lean();
+    }
+    if (!matchedDoc) {
+      matchedDoc = await Carrier.findOne({
+        shipStationId: { $in: ssVariants },
+      }).lean();
+    }
+  }
+
+  // 2b. If no explicit shipStationId was stored on Mongo Order, preserve existing ShipStation shipment's carrier_id
+  //     when its carrier_code matches the requested carrierType (prevents switching accounts on reload).
+  const existingSsId = formatShipStationId(existingShipmentCarrierId);
+  const normReqType = String(carrierType || "").trim().toLowerCase();
+  const normExistingCode = String(existingShipmentCarrierCode || "")
+    .trim()
+    .toLowerCase();
+
+  const existingCodeMatches =
+    Boolean(existingSsId) &&
+    Boolean(normReqType) &&
+    (normExistingCode === normReqType ||
+      (normReqType.includes("usps") && normExistingCode.includes("stamps")) ||
+      (normReqType.includes("stamps") && normExistingCode.includes("usps")) ||
+      (normReqType.includes("ups") && normExistingCode.includes("ups")) ||
+      (normReqType.includes("fedex") && normExistingCode.includes("fedex")));
+
+  if (!matchedDoc && !explicitSsId && existingCodeMatches) {
+    const ssVariants = [existingSsId, existingSsId.replace(/^se-/i, "")];
+    matchedDoc =
+      (divisionId
+        ? await Carrier.findOne({
+            division: divisionId,
+            shipStationId: { $in: ssVariants },
+          }).lean()
+        : null) ||
+      (await Carrier.findOne({ shipStationId: { $in: ssVariants } }).lean());
+  }
+
+  // 3. Case-insensitive fallback by carrierType + aliases when no explicit ShipStation ID was supplied
+  if (!matchedDoc && !explicitSsId && !existingCodeMatches && carrierType) {
+    const normalizedType = normReqType;
+    const aliasList = [normalizedType];
+    if (normalizedType.includes("usps") || normalizedType.includes("stamps")) {
+      aliasList.push("usps", "stamps_com");
+    } else if (normalizedType.includes("ups")) {
+      aliasList.push("ups", "ups_walleted");
+    } else if (normalizedType.includes("fedex")) {
+      aliasList.push("fedex", "fedex_walleted");
+    }
+
+    const typeRegexes = [...new Set(aliasList)].map(
+      (alias) => new RegExp(`^${escapeRegex(alias)}$`, "i"),
+    );
+
+    if (divisionId) {
+      matchedDoc = await Carrier.findOne({
+        carrierType: { $in: typeRegexes },
+        division: divisionId,
+        isActive: true,
+      }).lean();
+    }
+    if (!matchedDoc) {
+      matchedDoc = await Carrier.findOne({
+        carrierType: { $in: typeRegexes },
+        isActive: true,
+      }).lean();
+    }
+  }
+
+  let resolvedSsId =
+    explicitSsId ||
+    (existingCodeMatches ? existingSsId : "") ||
+    formatShipStationId(matchedDoc?.shipStationId);
+  let resolvedCarrierType = matchedDoc?.carrierType || carrierType || "";
+
+  // 4. Final fallback: resolve directly from ShipStation's connected carriers
+  if (!resolvedSsId && resolvedCarrierType) {
+    try {
+      const ssCarriersRaw = await getCarriers();
+      const list = Array.isArray(ssCarriersRaw?.carriers)
+        ? ssCarriersRaw.carriers
+        : [];
+      const targetLower = String(resolvedCarrierType).trim().toLowerCase();
+      const found = list.find((c) => {
+        const code = String(c?.carrier_code || "").toLowerCase();
+        const name = String(c?.friendly_name || "").toLowerCase();
+        return (
+          code === targetLower ||
+          name === targetLower ||
+          (targetLower === "usps" && code === "stamps_com") ||
+          (targetLower === "stamps_com" && name.includes("usps"))
+        );
+      });
+      if (found?.carrier_id) {
+        resolvedSsId = formatShipStationId(found.carrier_id);
+        if (!resolvedCarrierType) resolvedCarrierType = found.carrier_code || "";
+      }
+    } catch {
+      // Handled by validation below
+    }
+  }
+
+  if (!resolvedSsId) {
+    throw new Error(
+      `Could not resolve a valid ShipStation carrier ID for ${resolvedCarrierType || "selected carrier"}.`,
+    );
+  }
+
+  return {
+    shipStationId: resolvedSsId,
+    carrierDoc: matchedDoc,
+    carrierType: resolvedCarrierType,
+  };
+};
+
+// --- HELPER: Safe ShipStation PUT (optional fallback only when explicitly allowed) ---
+const updateShipmentSafely = async (
+  shipmentId,
+  payload,
+  { allowPackageFallback = true } = {},
+) => {
+  try {
+    return await updateShipment(shipmentId, payload);
+  } catch (err) {
+    const hasCustomPkg =
+      allowPackageFallback &&
+      Array.isArray(payload.packages) &&
+      payload.packages.some((p) => p.package_code && p.package_code !== "package");
+
+    if (hasCustomPkg) {
+      console.warn(
+        `[ShipStation] PUT /shipments/${shipmentId} rejected package_code (${err.message}); retrying with standard 'package'.`,
+      );
+      const fallbackPayload = {
+        ...payload,
+        packages: payload.packages.map((p) => ({
+          ...p,
+          package_code: "package",
+        })),
+      };
+      return await updateShipment(shipmentId, fallbackPayload);
+    }
+    throw err;
+  }
 };
 
 // --- HELPER: Resolve Division Tag from MongoDB ---
@@ -249,26 +503,34 @@ export const syncShipmentDivisionTag = async (
 };
 
 // --- HELPER: Build Writable ShipStation v2 Shipment Body ---
+// Keeps rate-affecting fields 100% identical to fetchRatesWithShipmentId and preserves existing paid amounts on PUT.
 const buildShipStationShipmentBody = ({
   order,
   displayId,
-  carrier,
+  shipStationCarrierId,
   finalServiceCode,
   isResidential,
   frontendPackages,
+  shipFrom = null,
+  confirmation = "none",
+  shippingAddressOverride = null,
+  existingLiveShipment = null,
 }) => {
-  const {
-    companyName,
-    recipientName,
-    line1,
-    line2,
-    city,
-    state,
-    zip,
-    country,
-    phone,
-    email,
-  } = order.shippingAddress || {};
+  const orderAddr = order.shippingAddress || {};
+  const overrideAddr = shippingAddressOverride || {};
+
+  const recipientName =
+    overrideAddr.recipientName || overrideAddr.name || orderAddr.recipientName;
+  const companyName = overrideAddr.companyName ?? orderAddr.companyName ?? "";
+  const line1 = overrideAddr.line1 || overrideAddr.street || orderAddr.line1;
+  const line2 = overrideAddr.line2 ?? orderAddr.line2 ?? "";
+  const city = overrideAddr.city || orderAddr.city;
+  const state = overrideAddr.state || orderAddr.state;
+  const zip = overrideAddr.zip || overrideAddr.postalCode || orderAddr.zip;
+  const country = overrideAddr.country || orderAddr.country || "US";
+  const phone = overrideAddr.phone ?? orderAddr.phone ?? "";
+  const email =
+    overrideAddr.email || orderAddr.email || order.customer?.contactEmail || "";
 
   const shipToCountry = normalizeCountry(country);
 
@@ -281,54 +543,72 @@ const buildShipStationShipmentBody = ({
 
   const finalPackages =
     frontendPackages && frontendPackages.length > 0
-      ? mapPackages(frontendPackages)
-      : mapPackages([], totalWeight);
+      ? mapPackages(frontendPackages, totalWeight, { omitInvalidDims: true })
+      : mapPackages([], totalWeight, { omitInvalidDims: true });
 
+  // Preserve ShipStation's existing paid totals on PUT so updating carrier/service never alters order financials
   const subtotal =
     order.items?.reduce(
       (acc, item) =>
         acc + Number(item.unitPrice || 0) * Number(item.quantity || 1),
       0,
     ) || 0;
-  const shippingCost = Number(order.shippingDetails?.shippingCost || 0);
-  const tax = subtotal * 0.08;
+  const fallbackShippingPaid = Number(order.shippingDetails?.shippingCost || 0);
+
+  const resolvedShippingPaid = existingLiveShipment?.shipping_paid
+    ? existingLiveShipment.shipping_paid
+    : {
+        currency: "usd",
+        amount: Number(fallbackShippingPaid.toFixed(2)),
+      };
+
+  const resolvedTaxPaid = existingLiveShipment?.tax_paid
+    ? existingLiveShipment.tax_paid
+    : {
+        currency: "usd",
+        amount: 0,
+      };
+
+  const resolvedAmountPaid = existingLiveShipment?.amount_paid
+    ? existingLiveShipment.amount_paid
+    : {
+        currency: "usd",
+        amount: Number(
+          (
+            subtotal +
+            Number(resolvedShippingPaid.amount || 0) +
+            Number(resolvedTaxPaid.amount || 0)
+          ).toFixed(2),
+        ),
+      };
 
   return {
     validate_address: "no_validation",
     external_shipment_id: displayId,
-    carrier_id: carrier.shipStationId,
+    carrier_id: formatShipStationId(shipStationCarrierId),
     service_code: finalServiceCode,
+    ship_date: getTodayDateStr(),
+    confirmation: String(confirmation || "none").trim() || "none",
+    insurance_provider: "none",
     create_sales_order: true,
-    is_gift: false,
-    zone: 0,
-    display_scheme: "paperless",
-    requested_shipment_service: finalServiceCode,
-    amount_paid: {
-      currency: "usd",
-      amount: Number((subtotal + shippingCost + tax).toFixed(2)),
-    },
-    shipping_paid: {
-      currency: "usd",
-      amount: Number(shippingCost.toFixed(2)),
-    },
-    tax_paid: {
-      currency: "usd",
-      amount: Number(tax.toFixed(2)),
-    },
+    is_gift: Boolean(existingLiveShipment?.is_gift),
+    amount_paid: resolvedAmountPaid,
+    shipping_paid: resolvedShippingPaid,
+    tax_paid: resolvedTaxPaid,
     ship_to: {
       name: recipientName,
-      phone: phone || "",
-      email: email || order.customer?.contactEmail || "",
-      company_name: companyName || "",
+      phone,
+      email,
+      company_name: companyName,
       address_line1: line1,
-      address_line2: line2 || "",
+      address_line2: line2,
       city_locality: city,
       state_province: state,
       postal_code: zip,
       country_code: shipToCountry,
       address_residential_indicator: isResidential ? "yes" : "no",
     },
-    ship_from: getMIKROShipFrom(),
+    ship_from: shipFrom || getMIKROShipFrom(),
     items:
       order.items?.map((item) => ({
         name: item.name ? item.name.substring(0, 200) : "Merchandise",
@@ -368,11 +648,12 @@ const extractLabelDetailsFromShipStation = async (order, liveShipment) => {
     order.shipstationDetails?.labelId ||
     null;
 
-  let shippingCost = Number(
-    liveShipment?.shipment_cost?.amount ??
-      liveShipment?.shipping_cost?.amount ??
-      0,
-  );
+  let shippingCost =
+    Number(
+      liveShipment?.shipment_cost?.amount ??
+        liveShipment?.shipping_cost?.amount ??
+        0,
+    ) + Number(liveShipment?.insurance_cost?.amount ?? 0);
 
   let shipDate = liveShipment?.ship_date || null;
 
@@ -437,7 +718,9 @@ const extractLabelDetailsFromShipStation = async (order, liveShipment) => {
               : [];
       }
       if (shippingCost <= 0) {
-        shippingCost = Number(labelObj.shipment_cost?.amount ?? 0);
+        shippingCost =
+          Number(labelObj.shipment_cost?.amount ?? 0) +
+          Number(labelObj.insurance_cost?.amount ?? 0);
       }
       if (!shipDate && labelObj.ship_date) {
         shipDate = labelObj.ship_date;
@@ -448,7 +731,7 @@ const extractLabelDetailsFromShipStation = async (order, liveShipment) => {
   return {
     labelId,
     trackingNumbers: [...new Set(trackingNumbers.map((t) => String(t).trim()))],
-    shippingCost,
+    shippingCost: Math.round(shippingCost * 100) / 100,
     shipDate,
   };
 };
@@ -951,7 +1234,12 @@ export const executeShipmentCreation = async (
   extraDetails = {},
 ) => {
   const displayId = order.orderNumber || order._id.toString();
-  const { recipientName, line1, city, state, zip } = order.shippingAddress || {};
+  const effectiveAddr = extraDetails.shippingAddress || order.shippingAddress || {};
+  const recipientName = effectiveAddr.recipientName || effectiveAddr.name;
+  const line1 = effectiveAddr.line1 || effectiveAddr.street;
+  const city = effectiveAddr.city;
+  const state = effectiveAddr.state;
+  const zip = effectiveAddr.zip || effectiveAddr.postalCode;
 
   if (!recipientName || !line1 || !city || !state || !zip)
     throw new Error("Incomplete destination address.");
@@ -961,26 +1249,8 @@ export const executeShipmentCreation = async (
   const finalServiceCode =
     serviceCodeOverride || order.shippingDetails?.serviceCode;
 
-  if (!finalCarrierType || !finalServiceCode)
+  if (!finalServiceCode || (!finalCarrierType && !extraDetails.shipStationId))
     throw new Error("Shipping carrier and service code must be selected.");
-
-  const divisionId = order.division._id || order.division;
-  const carrier = await Carrier.findOne({
-    carrierType: finalCarrierType,
-    division: divisionId,
-    isActive: true,
-  });
-  if (!carrier)
-    throw new Error(`Carrier configuration not found for ${finalCarrierType}.`);
-
-  const baseShipmentBody = buildShipStationShipmentBody({
-    order,
-    displayId,
-    carrier,
-    finalServiceCode,
-    isResidential,
-    frontendPackages,
-  });
 
   const existingShipmentId = order.shipstationDetails?.orderId || null;
   let existingLiveShipment = null;
@@ -1010,6 +1280,32 @@ export const executeShipmentCreation = async (
     );
   }
 
+  const divisionId = order.division?._id || order.division;
+  const resolvedCarrier = await resolveCarrierForShipment({
+    shipStationId:
+      extraDetails.shipStationId || order.shippingDetails?.shipStationId || "",
+    carrierId: extraDetails.carrierId || order.shippingDetails?.carrierId || "",
+    carrierType: finalCarrierType,
+    divisionId,
+    existingShipmentCarrierId: existingLiveShipment?.carrier_id || "",
+    existingShipmentCarrierCode: existingLiveShipment?.carrier_code || "",
+  });
+
+  const shipFrom = await resolveShipFromAddress(extraDetails.shipFromId);
+
+  const baseShipmentBody = buildShipStationShipmentBody({
+    order,
+    displayId,
+    shipStationCarrierId: resolvedCarrier.shipStationId,
+    finalServiceCode,
+    isResidential,
+    frontendPackages,
+    shipFrom,
+    confirmation: extraDetails.confirmation || "none",
+    shippingAddressOverride: extraDetails.shippingAddress || null,
+    existingLiveShipment,
+  });
+
   const isRecreatingCancelled = existingLiveStatus === "cancelled";
   const isUpdatingPending =
     Boolean(existingShipmentId) && existingLiveStatus === "pending";
@@ -1031,7 +1327,9 @@ export const executeShipmentCreation = async (
         : {}),
     };
 
-    const updated = await updateShipment(existingShipmentId, updatePayload);
+    const updated = await updateShipmentSafely(existingShipmentId, updatePayload, {
+      allowPackageFallback: true,
+    });
     if (updated && (updated.shipment_id || updated.shipmentId)) {
       processedShipment = updated;
       wasUpdatedInPlace = true;
@@ -1052,9 +1350,10 @@ export const executeShipmentCreation = async (
       }
 
       const { create_sales_order, ...writableUpdateBody } = baseShipmentBody;
-      const updated = await updateShipment(
+      const updated = await updateShipmentSafely(
         existingShipmentId,
         writableUpdateBody,
+        { allowPackageFallback: true },
       );
       const updatedStatus = String(
         updated?.shipment_status || updated?.shipmentStatus || "",
@@ -1136,10 +1435,14 @@ export const executeShipmentCreation = async (
     order.orderNumber = resolvedExternalId;
   }
 
-  order.shippingDetails.carrierId = carrier._id;
-  order.shippingDetails.carrierType = finalCarrierType;
+  if (resolvedCarrier.carrierDoc?._id) {
+    order.shippingDetails.carrierId = resolvedCarrier.carrierDoc._id;
+  } else {
+    order.shippingDetails.carrierId = undefined;
+  }
+  order.shippingDetails.carrierType = resolvedCarrier.carrierType;
   order.shippingDetails.serviceCode = finalServiceCode;
-  order.shippingDetails.shipStationId = carrier.shipStationId || "";
+  order.shippingDetails.shipStationId = resolvedCarrier.shipStationId;
 
   if (isRecreatingCancelled) {
     order.shippingDetails.trackingNumber = "";
@@ -1304,52 +1607,515 @@ export const fetchRateShoppers = catchAsync(async (req, res, next) => {
   }
 });
 
+// Rate Browser endpoint: queries ALL connected ShipStation carriers with exact parity to label purchase
 export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
   const { shipmentId } = req.params;
   const rateOptions = req.body.rate_options || {};
+  const overrides = req.body.shipment || {};
 
-  if (!shipmentId) return next(new AppError("Shipment ID is required.", 400));
+  if (!shipmentId) {
+    return next(new AppError("Shipment or Order ID is required.", 400));
+  }
 
   try {
-    const order = await Order.findOne({
-      "shipstationDetails.orderId": shipmentId,
-    })
-      .select("division")
+    const isObjectId = /^[0-9a-fA-F]{24}$/.test(String(shipmentId));
+    const orderQuery = isObjectId
+      ? { $or: [{ _id: shipmentId }, { "shipstationDetails.orderId": shipmentId }] }
+      : { "shipstationDetails.orderId": shipmentId };
+
+    const order = await Order.findOne(orderQuery)
+      .select(
+        "division customer shippingAddress shippingDetails items shipstationDetails",
+      )
       .lean();
-    if (!order)
+
+    if (!order) {
       return next(
-        new AppError(
-          "The active order for this shipment could not be located.",
-          404,
-        ),
+        new AppError("The active order for this shipment could not be located.", 404),
+      );
+    }
+
+    const [ssCarriersRaw, divisionCarriers, allActiveCobraCarriers] =
+      await Promise.all([
+        getCarriers().catch(() => ({ carriers: [] })),
+        Carrier.find({ division: order.division, isActive: true })
+          .sort({ orderOfServices: 1, carrierType: 1 })
+          .lean(),
+        Carrier.find({ isActive: true })
+          .sort({ orderOfServices: 1, carrierType: 1 })
+          .lean(),
+      ]);
+
+    const customerCarrierBySsId = new Map();
+    divisionCarriers.forEach((c) => {
+      const ssId = formatShipStationId(c.shipStationId);
+      if (ssId && !customerCarrierBySsId.has(ssId)) {
+        customerCarrierBySsId.set(ssId, c);
+      }
+    });
+
+    const anyCobraCarrierBySsId = new Map();
+    allActiveCobraCarriers.forEach((c) => {
+      const ssId = formatShipStationId(c.shipStationId);
+      if (ssId && !anyCobraCarrierBySsId.has(ssId)) {
+        anyCobraCarrierBySsId.set(ssId, c);
+      }
+    });
+
+    const allCarriersBySsId = new Map();
+    const packageMap = new Map();
+
+    const ssCarriersList = Array.isArray(ssCarriersRaw?.carriers)
+      ? ssCarriersRaw.carriers
+      : [];
+
+    ssCarriersList.forEach((sc) => {
+      if (sc?.disabled_by_billing_plan === true) return;
+      const ssId = formatShipStationId(sc.carrier_id);
+      if (!ssId) return;
+
+      const customerCobra = customerCarrierBySsId.get(ssId) || null;
+      const fallbackCobra = anyCobraCarrierBySsId.get(ssId) || null;
+      const matchedCobra = customerCobra || fallbackCobra;
+
+      const displayName =
+        customerCobra?.accountName ||
+        sc.nickname ||
+        sc.friendly_name ||
+        matchedCobra?.accountName ||
+        sc.carrier_code ||
+        ssId;
+
+      const carrierGroupName =
+        sc.friendly_name ||
+        String(sc.carrier_code || "Other").toUpperCase();
+
+      allCarriersBySsId.set(ssId, {
+        shipStationId: ssId,
+        carrierCode: sc.carrier_code || matchedCobra?.carrierType || "",
+        friendlyName: sc.friendly_name || displayName,
+        accountName: displayName,
+        accountNumber: sc.account_number || matchedCobra?.accountNumber || "",
+        isCustomerCarrier: Boolean(customerCobra),
+        cobraCarrier: matchedCobra,
+        customerCobraCarrier: customerCobra,
+      });
+
+      if (Array.isArray(sc.packages)) {
+        sc.packages.forEach((pkg) => {
+          const pkgCode = String(
+            pkg?.package_code || pkg?.packageCode || "",
+          ).trim();
+          if (!pkgCode || pkgCode === "package" || pkgCode === "all") return;
+
+          const pkgName = String(pkg?.name || pkgCode)
+            .replace(/_/g, " ")
+            .trim();
+
+          if (!packageMap.has(pkgCode)) {
+            packageMap.set(pkgCode, {
+              value: pkgCode,
+              label: pkgName,
+              group: carrierGroupName,
+              isGeneric: false,
+              carrierIds: new Set([ssId]),
+              dimensions:
+                pkg?.dimensions &&
+                Number(pkg.dimensions.length) > 0 &&
+                Number(pkg.dimensions.width) > 0 &&
+                Number(pkg.dimensions.height) > 0
+                  ? {
+                      length: Number(pkg.dimensions.length),
+                      width: Number(pkg.dimensions.width),
+                      height: Number(pkg.dimensions.height),
+                      unit: pkg.dimensions.unit || "inch",
+                    }
+                  : null,
+            });
+          } else {
+            packageMap.get(pkgCode).carrierIds.add(ssId);
+          }
+        });
+      }
+    });
+
+    allActiveCobraCarriers.forEach((c) => {
+      const ssId = formatShipStationId(c.shipStationId);
+      if (!ssId || allCarriersBySsId.has(ssId)) return;
+      const isCust = customerCarrierBySsId.has(ssId);
+      allCarriersBySsId.set(ssId, {
+        shipStationId: ssId,
+        carrierCode: c.carrierType || "",
+        friendlyName: c.accountName || c.carrierType || ssId,
+        accountName: c.accountName || c.carrierType || ssId,
+        accountNumber: c.accountNumber || "",
+        isCustomerCarrier: isCust,
+        cobraCarrier: c,
+        customerCobraCarrier: isCust ? c : null,
+      });
+    });
+
+    const configuredCarrierSummaries = Array.from(allCarriersBySsId.values())
+      .map((entry) => ({
+        cobraCarrierId: entry.cobraCarrier ? String(entry.cobraCarrier._id) : "",
+        shipStationId: entry.shipStationId,
+        carrierType: entry.cobraCarrier?.carrierType || entry.carrierCode,
+        accountName: entry.accountName,
+        accountNumber: entry.accountNumber,
+        isCustomerCarrier: entry.isCustomerCarrier,
+        enabledServiceCodes: (entry.customerCobraCarrier?.enabledServices || [])
+          .filter((s) => s.isActive)
+          .map((s) => s.serviceCode),
+      }))
+      .sort((a, b) => {
+        if (a.isCustomerCarrier !== b.isCustomerCarrier) {
+          return a.isCustomerCarrier ? -1 : 1;
+        }
+        return String(a.accountName).localeCompare(String(b.accountName));
+      });
+
+    const packageOptions = [
+      {
+        value: "package",
+        label: "Package",
+        group: "Standard",
+        isGeneric: true,
+        carrierIds: [],
+        dimensions: null,
+      },
+      {
+        value: "all",
+        label: "All Package Types",
+        group: "Standard",
+        isGeneric: true,
+        carrierIds: [],
+        dimensions: null,
+      },
+      ...Array.from(packageMap.values())
+        .map((pkg) => ({
+          ...pkg,
+          carrierIds: Array.from(pkg.carrierIds),
+        }))
+        .sort((a, b) => {
+          const gDiff = a.group.localeCompare(b.group);
+          if (gDiff !== 0) return gDiff;
+          return a.label.localeCompare(b.label);
+        }),
+    ];
+
+    if (allCarriersBySsId.size === 0) {
+      return res.status(200).json({
+        status: "success",
+        results: 0,
+        data: {
+          rates: [],
+          meta: {
+            totalConfiguredCarriers: 0,
+            availableCarriersCount: 0,
+            configuredCarriers: [],
+            packageOptions,
+            carrierErrors: [
+              {
+                carrierId: null,
+                carrierName: "Configuration",
+                message: "No connected ShipStation carriers were found.",
+              },
+            ],
+          },
+        },
+      });
+    }
+
+    const requestedPackageCode = String(overrides.packageCode || "package").trim();
+    const requestedFilterId = formatShipStationId(overrides.carrierFilterId);
+
+    let targetCarrierIds =
+      requestedFilterId && allCarriersBySsId.has(requestedFilterId)
+        ? [requestedFilterId]
+        : Array.from(allCarriersBySsId.keys());
+
+    if (
+      requestedPackageCode &&
+      requestedPackageCode !== "package" &&
+      requestedPackageCode !== "all"
+    ) {
+      const pkgEntry = packageMap.get(requestedPackageCode);
+      if (pkgEntry && pkgEntry.carrierIds.size > 0) {
+        const compatible = targetCarrierIds.filter((cid) =>
+          pkgEntry.carrierIds.has(cid),
+        );
+        if (compatible.length > 0) {
+          targetCarrierIds = compatible;
+        }
+      }
+    }
+
+    const shipFrom = await resolveShipFromAddress(overrides.warehouseId);
+    const orderAddr = order.shippingAddress || {};
+    const toOverride = overrides.shipTo || {};
+
+    const shipTo = {
+      name: toOverride.name || orderAddr.recipientName || "Customer",
+      company_name: toOverride.companyName ?? orderAddr.companyName ?? "",
+      phone: toOverride.phone || orderAddr.phone || "",
+      email: toOverride.email || orderAddr.email || "",
+      address_line1: toOverride.line1 || orderAddr.line1 || "123 Main St",
+      address_line2: toOverride.line2 ?? orderAddr.line2 ?? "",
+      city_locality: toOverride.city || orderAddr.city || "",
+      state_province: toOverride.state || orderAddr.state || "",
+      postal_code: toOverride.postalCode || orderAddr.zip || "",
+      country_code: normalizeCountry(
+        toOverride.country || orderAddr.country || "US",
+      ),
+      address_residential_indicator:
+        overrides.isResidential === true
+          ? "yes"
+          : overrides.isResidential === false
+            ? "no"
+            : "unknown",
+    };
+
+    const totalItemWeightOz =
+      order.items?.reduce(
+        (acc, item) =>
+          acc + Number(item.weight || 0) * Number(item.quantity || 1),
+        0,
+      ) || 16;
+
+    let ratePackages;
+    if (Array.isArray(overrides.packages) && overrides.packages.length > 0) {
+      ratePackages = mapPackages(overrides.packages, totalItemWeightOz, {
+        omitInvalidDims: true,
+      });
+    } else if (overrides.weightInOunces !== undefined || overrides.dimensions) {
+      const dims = overrides.dimensions || {};
+      const singlePkg = {
+        packageCode: requestedPackageCode === "all" ? "" : requestedPackageCode,
+        weightInOunces:
+          Number(overrides.weightInOunces) > 0
+            ? Number(overrides.weightInOunces)
+            : Number(order.shippingDetails?.totalWeightOunces) ||
+              totalItemWeightOz,
+        length: Number(dims.length) || 0,
+        width: Number(dims.width) || 0,
+        height: Number(dims.height) || 0,
+      };
+      ratePackages = mapPackages([singlePkg], totalItemWeightOz, {
+        omitInvalidDims: true,
+      });
+    } else if (
+      Array.isArray(order.shippingDetails?.packages) &&
+      order.shippingDetails.packages.length > 0
+    ) {
+      ratePackages = mapPackages(
+        order.shippingDetails.packages.map((p) => ({
+          ...p,
+          packageCode:
+            requestedPackageCode === "all"
+              ? ""
+              : requestedPackageCode || p.packageCode || "package",
+        })),
+        totalItemWeightOz,
+        { omitInvalidDims: true },
+      );
+    } else {
+      ratePackages = mapPackages([], totalItemWeightOz, {
+        omitInvalidDims: true,
+      });
+    }
+
+    const confirmation = String(overrides.confirmation || "none").trim() || "none";
+
+    // Identical rate-affecting properties as buildShipStationShipmentBody
+    const buildPayloadForCarriers = (carrierIds, stripPackageCode = false) => ({
+      shipment: {
+        validate_address: "no_validation",
+        ship_date: getTodayDateStr(),
+        ship_from: shipFrom,
+        ship_to: shipTo,
+        confirmation,
+        insurance_provider: "none",
+        packages: stripPackageCode
+          ? ratePackages.map(({ package_code, ...rest }) => rest)
+          : ratePackages,
+      },
+      rate_options: {
+        ...rateOptions,
+        carrier_ids: carrierIds,
+        calculate_tax_amount: false,
+      },
+    });
+
+    const rawRates = [];
+    const carrierErrors = [];
+
+    try {
+      const batchResp = await getRates(
+        buildPayloadForCarriers(targetCarrierIds, false),
+      );
+      const rateResp = batchResp?.rate_response || {};
+      if (Array.isArray(rateResp.rates)) rawRates.push(...rateResp.rates);
+      if (Array.isArray(rateResp.errors)) {
+        rateResp.errors.forEach((err) => {
+          const cid = formatShipStationId(err.carrier_id);
+          const matched = allCarriersBySsId.get(cid);
+          carrierErrors.push({
+            carrierId: cid || null,
+            carrierName:
+              matched?.accountName ||
+              matched?.friendlyName ||
+              err.carrier_friendly_name ||
+              err.carrier_code ||
+              "Carrier",
+            message: err.message || "Unable to calculate rates for this carrier.",
+          });
+        });
+      }
+    } catch {
+      await runWithConcurrency(targetCarrierIds, 5, async (cid) => {
+        const matched = allCarriersBySsId.get(cid);
+        try {
+          const singleResp = await getRates(
+            buildPayloadForCarriers([cid], false),
+          );
+          const rList = singleResp?.rate_response?.rates || [];
+          rawRates.push(...rList);
+          const errs = singleResp?.rate_response?.errors || [];
+          errs.forEach((err) => {
+            carrierErrors.push({
+              carrierId: cid,
+              carrierName:
+                matched?.accountName ||
+                matched?.friendlyName ||
+                err.carrier_code ||
+                "Carrier",
+              message: err.message || "Unable to calculate rates.",
+            });
+          });
+        } catch (singleErr) {
+          try {
+            const retryResp = await getRates(
+              buildPayloadForCarriers([cid], true),
+            );
+            const rList = retryResp?.rate_response?.rates || [];
+            rawRates.push(...rList);
+          } catch (retryErr) {
+            carrierErrors.push({
+              carrierId: cid,
+              carrierName: matched?.accountName || matched?.friendlyName || cid,
+              message:
+                retryErr.message ||
+                singleErr.message ||
+                "Carrier rate request failed.",
+            });
+          }
+        }
+      });
+    }
+
+    const dedupeMap = new Map();
+    const availableCarrierIdSet = new Set();
+
+    rawRates.forEach((r) => {
+      const ssCarrierId = formatShipStationId(r.carrier_id);
+      if (!ssCarrierId) return;
+
+      const carrierMeta = allCarriersBySsId.get(ssCarrierId);
+      const customerCobra = carrierMeta?.customerCobraCarrier || null;
+      const anyCobra = carrierMeta?.cobraCarrier || null;
+
+      const enabledSet = new Set(
+        (customerCobra?.enabledServices || [])
+          .filter((s) => s.isActive)
+          .map((s) => s.serviceCode),
       );
 
-    const configuredCarriers = await Carrier.find({
-      division: order.division,
-      isActive: true,
-    })
-      .select("shipStationId")
-      .lean();
-    rateOptions.carrier_ids = configuredCarriers
-      .map((c) => c.shipStationId)
-      .filter(Boolean);
+      const shippingAmount = Number(r.shipping_amount?.amount || 0);
+      const insuranceAmount = Number(r.insurance_amount?.amount || 0);
+      const confirmationAmount = Number(r.confirmation_amount?.amount || 0);
+      const otherAmount = Number(r.other_amount?.amount || 0);
+      const totalCost =
+        Math.round(
+          (shippingAmount + insuranceAmount + confirmationAmount + otherAmount) *
+            100,
+        ) / 100;
 
-    const response = await getRatesWithShipmentId(shipmentId, rateOptions);
-    const rawRates = response?.rate_response?.rates || [];
+      const packageType = r.package_type || "package";
+      const normalized = {
+        rateId: r.rate_id,
+        carrierId: ssCarrierId,
+        cobraCarrierId: anyCobra ? String(anyCobra._id) : "",
+        cobraCarrierType: anyCobra?.carrierType || r.carrier_code || "",
+        accountName:
+          carrierMeta?.accountName ||
+          r.carrier_friendly_name ||
+          r.carrier_code ||
+          "",
+        accountNumber: carrierMeta?.accountNumber || "",
+        carrierCode: r.carrier_code || carrierMeta?.carrierCode || "",
+        carrierFriendlyName:
+          r.carrier_friendly_name ||
+          carrierMeta?.friendlyName ||
+          r.carrier_code ||
+          "Carrier",
+        serviceCode: r.service_code,
+        serviceName: r.service_type || r.service_code,
+        packageType,
+        shippingAmount,
+        insuranceAmount,
+        confirmationAmount,
+        otherAmount,
+        shipmentCost: totalCost,
+        transitDays:
+          r.delivery_days !== undefined && r.delivery_days !== null
+            ? Number(r.delivery_days)
+            : null,
+        carrierDeliveryDays: r.carrier_delivery_days || null,
+        estimatedDeliveryDate: r.estimated_delivery_date || null,
+        guaranteedService: Boolean(r.guaranteed_service),
+        trackable: Boolean(r.trackable),
+        rateAttributes: Array.isArray(r.rate_attributes) ? r.rate_attributes : [],
+        warningMessages: Array.isArray(r.warning_messages)
+          ? r.warning_messages
+          : [],
+        isCustomerCarrier: Boolean(carrierMeta?.isCustomerCarrier),
+        isEnabledInCobra: enabledSet.has(r.service_code),
+      };
 
-    const normalizedRates = rawRates.map((r) => ({
-      rateId: r.rate_id,
-      serviceCode: r.service_code,
-      serviceName: r.service_type || r.service_code,
-      shipmentCost: r.shipping_amount?.amount || 0,
-      transitDays: r.delivery_days || null,
-      carrierFriendlyName: r.carrier_friendly_name || r.carrier_code,
-    }));
+      availableCarrierIdSet.add(ssCarrierId);
+
+      const dedupeKey = `${ssCarrierId}|${normalized.serviceCode}|${packageType}|${totalCost}`;
+      const existing = dedupeMap.get(dedupeKey);
+      if (!existing) {
+        dedupeMap.set(dedupeKey, normalized);
+      } else if (
+        normalized.rateAttributes.length > existing.rateAttributes.length ||
+        (normalized.estimatedDeliveryDate && !existing.estimatedDeliveryDate)
+      ) {
+        dedupeMap.set(dedupeKey, normalized);
+      }
+    });
+
+    const normalizedRates = Array.from(dedupeMap.values()).sort((a, b) => {
+      if (a.shipmentCost !== b.shipmentCost) return a.shipmentCost - b.shipmentCost;
+      const daysA = a.transitDays ?? 999;
+      const daysB = b.transitDays ?? 999;
+      return daysA - daysB;
+    });
 
     res.status(200).json({
       status: "success",
       results: normalizedRates.length,
-      data: { rates: normalizedRates },
+      data: {
+        rates: normalizedRates,
+        meta: {
+          totalConfiguredCarriers: allCarriersBySsId.size,
+          availableCarriersCount: availableCarrierIdSet.size,
+          configuredCarriers: configuredCarrierSummaries,
+          packageOptions,
+          carrierErrors,
+        },
+      },
     });
   } catch (error) {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
@@ -1375,7 +2141,7 @@ export const fetchLiveRates = catchAsync(async (req, res, next) => {
     return next(new AppError("Carrier Code is required to fetch rates.", 400));
 
   const carrier = await Carrier.findOne({
-    carrierType: carrierCode,
+    carrierType: { $regex: new RegExp(`^${escapeRegex(carrierCode)}$`, "i") },
     division: divisionId,
     isActive: true,
   }).lean();
@@ -1390,6 +2156,8 @@ export const fetchLiveRates = catchAsync(async (req, res, next) => {
   const ratePayload = {
     shipment: {
       validate_address: "no_validation",
+      ship_date: getTodayDateStr(),
+      insurance_provider: "none",
       ship_to: {
         name: address.firstName
           ? `${address.firstName} ${address.lastName}`.trim()
@@ -1463,6 +2231,8 @@ export const getCheckoutRates = catchAsync(async (req, res, next) => {
         const ratePayload = {
           shipment: {
             validate_address: "no_validation",
+            ship_date: getTodayDateStr(),
+            insurance_provider: "none",
             ship_to: {
               name: address.firstName
                 ? `${address.firstName} ${address.lastName}`.trim()
@@ -1537,8 +2307,13 @@ export const createOrderShipment = catchAsync(async (req, res, next) => {
   const {
     packages,
     isResidential,
+    carrierId,
+    shipStationId,
     carrierCode,
     serviceCode,
+    shipFromId,
+    confirmation,
+    shippingAddress,
     cartoons,
     pallets,
     totalBoxes,
@@ -1565,7 +2340,18 @@ export const createOrderShipment = catchAsync(async (req, res, next) => {
       isResidential,
       carrierCode,
       serviceCode,
-      { cartoons, pallets, totalBoxes, totalWeightOunces, processingFees },
+      {
+        carrierId,
+        shipStationId,
+        shipFromId,
+        confirmation,
+        shippingAddress,
+        cartoons,
+        pallets,
+        totalBoxes,
+        totalWeightOunces,
+        processingFees,
+      },
     );
     res.status(200).json({
       status: "success",
@@ -1584,8 +2370,13 @@ export const updateOrderShipment = catchAsync(async (req, res, next) => {
   const {
     packages,
     isResidential,
+    carrierId,
+    shipStationId,
     carrierCode,
     serviceCode,
+    shipFromId,
+    confirmation,
+    shippingAddress,
     cartoons,
     pallets,
     totalBoxes,
@@ -1626,7 +2417,18 @@ export const updateOrderShipment = catchAsync(async (req, res, next) => {
       isResidential,
       carrierCode,
       serviceCode,
-      { cartoons, pallets, totalBoxes, totalWeightOunces, processingFees },
+      {
+        carrierId,
+        shipStationId,
+        shipFromId,
+        confirmation,
+        shippingAddress,
+        cartoons,
+        pallets,
+        totalBoxes,
+        totalWeightOunces,
+        processingFees,
+      },
     );
 
     res.status(200).json({
@@ -1646,6 +2448,13 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
   const {
     packages,
     weightInOunces,
+    isResidential = false,
+    shipFromId = "",
+    confirmation = "none",
+    shippingAddress = null,
+    quotedShippingCost = null,
+    carrierId = "",
+    shipStationId = "",
     carrierCode,
     serviceCode,
     cartoons,
@@ -1658,19 +2467,21 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
   const order = await Order.findById(orderId).populate("division customer");
   if (!order) return next(new AppError("Order not found", 404));
 
-  const finalCarrierType = carrierCode;
-  const finalServiceCode = serviceCode;
+  const finalCarrierType = carrierCode || order.shippingDetails?.carrierType;
+  const finalServiceCode = serviceCode || order.shippingDetails?.serviceCode;
 
-  if (!finalCarrierType || !finalServiceCode)
+  if (!finalServiceCode || (!finalCarrierType && !shipStationId)) {
     return next(
       new AppError("Shipping carrier and service code must be selected.", 400),
     );
+  }
 
   const shipmentId = order.shipstationDetails?.orderId;
-  if (!shipmentId)
+  if (!shipmentId) {
     return next(
       new AppError("No active ShipStation shipment found for this order.", 400),
     );
+  }
 
   let totalWeight = weightInOunces;
   if (packages && packages.length > 0) {
@@ -1680,24 +2491,79 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     );
   }
 
-  await syncShipmentDivisionTag(shipmentId, order);
-
-  const labelPayload = {
-    carrier_id: finalCarrierType,
-    service_code: finalServiceCode,
-    weight: {
-      value: totalWeight,
-      units: "ounces",
-    },
-    packages: mapPackages(packages, totalWeight),
-    validate_address: "no_validation",
-    label_layout: "4x6",
-    label_format: "pdf",
-    label_download_type: "url",
-    display_scheme: "label",
-  };
-
   try {
+    // 1. Pre-fetch existing ShipStation shipment so we preserve its carrier fallback & paid amounts
+    let existingLiveShipment = null;
+    try {
+      existingLiveShipment = await getShipmentById(shipmentId);
+    } catch (fetchErr) {
+      console.warn(
+        `[ShipStation] Could not pre-fetch shipment ${shipmentId} before label update:`,
+        fetchErr.message,
+      );
+    }
+
+    const divisionId = order.division?._id || order.division;
+    const resolvedCarrier = await resolveCarrierForShipment({
+      shipStationId: shipStationId || order.shippingDetails?.shipStationId || "",
+      carrierId: carrierId || order.shippingDetails?.carrierId || "",
+      carrierType: finalCarrierType,
+      divisionId,
+      existingShipmentCarrierId: existingLiveShipment?.carrier_id || "",
+      existingShipmentCarrierCode: existingLiveShipment?.carrier_code || "",
+    });
+
+    const shipFrom = await resolveShipFromAddress(shipFromId);
+    const displayId = order.orderNumber || order._id.toString();
+
+    // 2. PUT exact selected carrier, service, packages, ship_from, ship_to, confirmation, ship_date
+    //    (Matches fetchRatesWithShipmentId 1-to-1 and never silently downgrades package_code)
+    const fullShipmentBody = buildShipStationShipmentBody({
+      order,
+      displayId,
+      shipStationCarrierId: resolvedCarrier.shipStationId,
+      finalServiceCode,
+      isResidential: Boolean(isResidential),
+      frontendPackages: packages,
+      shipFrom,
+      confirmation,
+      shippingAddressOverride: shippingAddress,
+      existingLiveShipment,
+    });
+
+    const { create_sales_order, ...writableUpdateBody } = fullShipmentBody;
+    const shipmentUpdatePayload = {
+      ...writableUpdateBody,
+      external_shipment_id:
+        existingLiveShipment?.external_shipment_id ||
+        order.shipstationDetails?.externalShipmentId ||
+        displayId,
+      ...(existingLiveShipment?.shipment_number
+        ? { shipment_number: existingLiveShipment.shipment_number }
+        : {}),
+    };
+
+    // Strict mode: do NOT silently swap package_code on label purchase (prevents unexpected price jumps)
+    await updateShipmentSafely(shipmentId, shipmentUpdatePayload, {
+      allowPackageFallback: false,
+    });
+
+    // Ensure division tag is attached on ShipStation before purchasing the label
+    await syncShipmentDivisionTag(
+      shipmentId,
+      order,
+      existingLiveShipment?.tags || [],
+    );
+
+    // 3. Purchase label on the updated shipment (strictly valid v2 label-format properties)
+    const labelPayload = {
+      validate_address: "no_validation",
+      label_layout: "4x6",
+      label_format: "pdf",
+      label_download_type: "url",
+      display_scheme: "label",
+    };
+
     const labelResponse = await createLabelForShipment(
       shipmentId,
       labelPayload,
@@ -1752,13 +2618,34 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
           ? [primaryTrackingNumber]
           : [];
 
-    const resolvedShippingCost = Number(
-      labelResponse.shipment_cost?.amount ??
-        order.shippingDetails?.shippingCost ??
-        0,
+    const hasLabelCost = labelResponse.shipment_cost?.amount !== undefined;
+    const labelShipmentCost = Number(labelResponse.shipment_cost?.amount ?? 0);
+    const labelInsuranceCost = Number(labelResponse.insurance_cost?.amount ?? 0);
+
+    const resolvedShippingCost = hasLabelCost
+      ? Math.round((labelShipmentCost + labelInsuranceCost) * 100) / 100
+      : Number(quotedShippingCost ?? order.shippingDetails?.shippingCost ?? 0);
+
+    // 4. Persist the exact purchased carrier/service/shipStationId/cost onto the COBRA order
+    const purchasedCarrierId = formatShipStationId(
+      labelResponse.carrier_id || resolvedCarrier.shipStationId,
     );
+    const purchasedServiceCode =
+      labelResponse.service_code || finalServiceCode;
+    const purchasedCarrierType =
+      resolvedCarrier.carrierDoc?.carrierType ||
+      labelResponse.carrier_code ||
+      resolvedCarrier.carrierType;
 
     order.status = "Shipped";
+    if (resolvedCarrier.carrierDoc?._id) {
+      order.shippingDetails.carrierId = resolvedCarrier.carrierDoc._id;
+    } else {
+      order.shippingDetails.carrierId = undefined;
+    }
+    order.shippingDetails.carrierType = purchasedCarrierType;
+    order.shippingDetails.serviceCode = purchasedServiceCode;
+    order.shippingDetails.shipStationId = purchasedCarrierId;
     order.shippingDetails.trackingNumber = allTrackingNumbers.join(", ");
     order.shippingDetails.shippingCost = resolvedShippingCost;
 
@@ -1804,7 +2691,7 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     if (!shipmentTracker) {
       shipmentTracker = new Shipment({
         order: order._id,
-        division: order.division._id,
+        division: divisionId,
         shipStationLabelId:
           labelResponse.label_id || labelResponse.labelId || "",
         currentStatus: "Label Purchased",
@@ -1813,7 +2700,7 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
         statusHistory: [
           {
             status: "Label Purchased",
-            notes: `Label generated via ${finalCarrierType}.`,
+            notes: `Label generated via ${purchasedCarrierType} (${purchasedServiceCode}) — $${resolvedShippingCost.toFixed(2)}.`,
           },
         ],
       });
@@ -1824,7 +2711,7 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
         labelResponse.label_id || labelResponse.labelId || "";
       shipmentTracker.statusHistory.push({
         status: "Label Purchased",
-        notes: `Label generated via ${finalCarrierType}.`,
+        notes: `Label generated via ${purchasedCarrierType} (${purchasedServiceCode}) — $${resolvedShippingCost.toFixed(2)}.`,
       });
     }
 
@@ -1858,11 +2745,7 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
               Number(order.shippingDetails?.totalWeightOunces || 0),
             shippingCost: resolvedShippingCost,
             shipDate: shipDateStr,
-            carrierType:
-              labelResponse.carrier_code ||
-              order.shippingDetails?.carrierType ||
-              finalCarrierType ||
-              "",
+            carrierType: purchasedCarrierType,
             memo: `Shipped via COBRA (${order.orderNumber})`,
             locationId: 586,
           },
@@ -1912,12 +2795,21 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
       }
     }
 
+    const quotedNum = Number(quotedShippingCost);
+    const costDelta =
+      Number.isFinite(quotedNum) && quotedNum > 0
+        ? Math.round((resolvedShippingCost - quotedNum) * 100) / 100
+        : 0;
+
     res.status(200).json({
       status: "success",
       data: {
         order,
         labelData,
         labelUrl,
+        shippingCost: resolvedShippingCost,
+        quotedShippingCost: Number.isFinite(quotedNum) ? quotedNum : null,
+        costDelta,
         trackingNumber: primaryTrackingNumber,
         trackingNumbers: allTrackingNumbers,
         netSuiteSync,

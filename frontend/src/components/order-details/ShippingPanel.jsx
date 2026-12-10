@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { useDispatch, useSelector } from 'react-redux';
+import { useSelector } from 'react-redux';
 import {
   Truck,
   Weight,
@@ -11,18 +11,45 @@ import {
   X,
   Search,
   Loader2,
-  Clock,
-  DollarSign,
   Ruler,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { toast } from 'sonner';
 
-import {
-  fetchRateShoppers,
-  fetchRatesWithShipmentId,
-  clearShipmentRates,
-} from '../../store/slices/rateSlice';
+import RateBrowserModal from './RateBrowserModal';
+
+const normalizeSsId = (id) =>
+  String(id || '')
+    .trim()
+    .replace(/^se-/i, '');
+
+const formatServiceCodeLabel = (code) => {
+  if (!code) return '';
+  return String(code)
+    .replace(/[_-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .map((word) => {
+      const lower = word.toLowerCase();
+      if (lower === 'ups') return 'UPS';
+      if (lower === 'usps') return 'USPS';
+      if (lower === 'fedex') return 'FedEx';
+      if (lower === 'dhl') return 'DHL';
+      if (lower === 'ltl') return 'LTL';
+      if (lower === '2day') return '2Day';
+      if (lower === '2nd') return '2nd';
+      if (lower === '3day') return '3Day';
+      return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+    })
+    .join(' ');
+};
+
+const formatPackageLabel = (code) => {
+  if (!code || code === 'package') return '';
+  return String(code)
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+};
 
 const generateTrackingLink = (carrier, trackingNumber) => {
   if (!trackingNumber) return '#';
@@ -51,21 +78,25 @@ export default function ShippingPanel({
   handleDirectSaveMetrics,
   manuallyAdjustedWeightOunces,
   shipmentId,
+  orderId,
+  orderNumber,
+  address,
+  warehouses = [],
+  selectedShipFromId = '',
+  isResidential = false,
+  confirmation = 'none',
+  onUpdateFulfillmentData,
+  onApplyRateConfig,
+  onRateApplied,
 }) {
-  const dispatch = useDispatch();
-
-  // Track Live Rate Shopper Statuses
-  const { shipmentRates = [], shipmentRatesStatus } = useSelector((state) => state.rates || {});
-
-  // Tap into the global Redux status to know when DB configurations are loading
+  const currentOrder = useSelector((state) => state.orders?.currentOrder || null);
   const { status: carrierStatus } = useSelector((state) => state.carriers || {});
   const { status: freightStatus } = useSelector((state) => state.freightProviders || {});
+  const { carriers: ssCarriers = [] } = useSelector((state) => state.shipstation || {});
 
   const [editingLogistics, setEditingLogistics] = useState(false);
   const [isMetricsModalOpen, setIsMetricsModalOpen] = useState(false);
   const [isRatesModalOpen, setIsRatesModalOpen] = useState(false);
-
-  const [isFetchingRates, setIsFetchingRates] = useState(false);
   const [isSavingMetrics, setIsSavingMetrics] = useState(false);
 
   // Strictly active carriers sorted by model's orderOfServices, then carrierType
@@ -83,91 +114,259 @@ export default function ShippingPanel({
     return freightProvidersData.filter((fp) => fp.isActive !== false);
   }, [freightProvidersData]);
 
-  // Resolve current <select> option value even if carrierId was not previously persisted on the order
-  const resolvedCarrierSelection = useMemo(() => {
+  // Fallback address from Redux currentOrder if prop wasn't explicitly passed
+  const resolvedAddress = useMemo(() => {
+    if (address && (address.zip || address.city || address.street)) return address;
+    const addr = currentOrder?.shippingAddress || {};
+    return {
+      name: addr.recipientName || '',
+      companyName: addr.companyName || '',
+      email: addr.email || '',
+      phone: addr.phone || '',
+      street: addr.line1 || '',
+      line2: addr.line2 || '',
+      city: addr.city || '',
+      state: addr.state || '',
+      zip: addr.zip || '',
+      country: addr.country || 'US',
+    };
+  }, [address, currentOrder?.shippingAddress]);
+
+  const resolvedOrderId = orderId || currentOrder?._id || '';
+  const resolvedOrderNumber = orderNumber || currentOrder?.orderNumber || '';
+
+  // Resolve current <select> option value while respecting exact shipStationId (prevents Rate Browser carrier overrides)
+  const { resolvedCarrierSelection, isSelectionInDropdown, matchedDivisionCarrier } = useMemo(() => {
     const sCarrierId = String(shipping.carrierId || '');
     const sCarrierType = String(shipping.carrierType || '');
     const sServiceCode = String(shipping.serviceCode || '');
+    const normSsId = normalizeSsId(shipping.shipStationId);
 
-    if (!sCarrierType && !sServiceCode) return '||';
+    if (!sCarrierType && !sServiceCode) {
+      return {
+        resolvedCarrierSelection: '||',
+        isSelectionInDropdown: true,
+        matchedDivisionCarrier: null,
+      };
+    }
 
+    // 1. If a specific ShipStation carrier account ID is set, only match a division carrier with that exact account ID
+    if (normSsId) {
+      const exactSsParcel = activeCarriers.find(
+        (c) =>
+          normalizeSsId(c.shipStationId) === normSsId &&
+          (c.enabledServices || []).some((s) => s.isActive && s.serviceCode === sServiceCode),
+      );
+      if (exactSsParcel) {
+        return {
+          resolvedCarrierSelection: `${exactSsParcel._id}|${exactSsParcel.carrierType}|${sServiceCode}`,
+          isSelectionInDropdown: true,
+          matchedDivisionCarrier: exactSsParcel,
+        };
+      }
+
+      const exactSsFreight = activeFreightProviders.find(
+        (fp) =>
+          normalizeSsId(fp.shipStationAccountId) === normSsId &&
+          `LTL_${fp.providerCode}` === sServiceCode,
+      );
+      if (exactSsFreight) {
+        return {
+          resolvedCarrierSelection: `${exactSsFreight._id}|${exactSsFreight.providerCode}|LTL_${exactSsFreight.providerCode}`,
+          isSelectionInDropdown: true,
+          matchedDivisionCarrier: null,
+        };
+      }
+
+      // Carrier/service came from Rate Browser (either another ShipStation account or a non-enabled service)
+      return {
+        resolvedCarrierSelection: `rateBrowser:${normSsId}|${sCarrierType}|${sServiceCode}`,
+        isSelectionInDropdown: false,
+        matchedDivisionCarrier:
+          activeCarriers.find((c) => normalizeSsId(c.shipStationId) === normSsId) || null,
+      };
+    }
+
+    // 2. Legacy fallback when shipStationId is not yet set on the order
     const exactParcel = activeCarriers.find(
       (c) =>
         String(c._id) === sCarrierId &&
-        (c.enabledServices || []).some((s) => s.isActive && s.serviceCode === sServiceCode)
+        (c.enabledServices || []).some((s) => s.isActive && s.serviceCode === sServiceCode),
     );
     if (exactParcel) {
-      return `${exactParcel._id}|${exactParcel.carrierType}|${sServiceCode}`;
+      return {
+        resolvedCarrierSelection: `${exactParcel._id}|${exactParcel.carrierType}|${sServiceCode}`,
+        isSelectionInDropdown: true,
+        matchedDivisionCarrier: exactParcel,
+      };
     }
 
     const matchedParcel =
       activeCarriers.find(
         (c) =>
           String(c.carrierType || '').toLowerCase() === sCarrierType.toLowerCase() &&
-          (c.enabledServices || []).some((s) => s.isActive && s.serviceCode === sServiceCode)
+          (c.enabledServices || []).some((s) => s.isActive && s.serviceCode === sServiceCode),
       ) ||
       activeCarriers.find((c) =>
-        (c.enabledServices || []).some((s) => s.isActive && s.serviceCode === sServiceCode)
+        (c.enabledServices || []).some((s) => s.isActive && s.serviceCode === sServiceCode),
       );
     if (matchedParcel) {
-      return `${matchedParcel._id}|${matchedParcel.carrierType}|${sServiceCode}`;
+      return {
+        resolvedCarrierSelection: `${matchedParcel._id}|${matchedParcel.carrierType}|${sServiceCode}`,
+        isSelectionInDropdown: true,
+        matchedDivisionCarrier: matchedParcel,
+      };
     }
 
     const matchedFreight = activeFreightProviders.find(
       (fp) =>
         String(fp._id) === sCarrierId ||
         `LTL_${fp.providerCode}` === sServiceCode ||
-        String(fp.providerCode || '').toLowerCase() === sCarrierType.toLowerCase()
+        String(fp.providerCode || '').toLowerCase() === sCarrierType.toLowerCase(),
     );
     if (matchedFreight) {
-      return `${matchedFreight._id}|${matchedFreight.providerCode}|LTL_${matchedFreight.providerCode}`;
+      return {
+        resolvedCarrierSelection: `${matchedFreight._id}|${matchedFreight.providerCode}|LTL_${matchedFreight.providerCode}`,
+        isSelectionInDropdown: true,
+        matchedDivisionCarrier: null,
+      };
     }
 
-    return `${sCarrierId}|${sCarrierType}|${sServiceCode}`;
+    return {
+      resolvedCarrierSelection: `${sCarrierId}|${sCarrierType}|${sServiceCode}`,
+      isSelectionInDropdown: false,
+      matchedDivisionCarrier: null,
+    };
   }, [
     shipping.carrierId,
     shipping.carrierType,
     shipping.serviceCode,
+    shipping.shipStationId,
     activeCarriers,
     activeFreightProviders,
   ]);
 
-  // Friendly display label for read-only view
-  const displayMethodLabel = useMemo(() => {
-    const [selId, selType, selService] = resolvedCarrierSelection.split('|');
+  // Structured display details for both read-only card and dropdown fallback option
+  const displayMethod = useMemo(() => {
+    const normSsId = normalizeSsId(shipping.shipStationId);
 
-    const parcelCarrier =
-      activeCarriers.find((c) => String(c._id) === selId) ||
-      activeCarriers.find(
-        (c) => String(c.carrierType || '').toLowerCase() === String(shipping.carrierType || '').toLowerCase()
-      );
+    // Optional bonus lookup against Redux ShipStation carriers list for friendly names after hard reload
+    const matchedSsCarrier =
+      (normSsId
+        ? ssCarriers.find((c) => normalizeSsId(c.id || c.carrier_id) === normSsId)
+        : null) ||
+      (shipping.carrierType
+        ? ssCarriers.find(
+            (c) =>
+              String(c.code || c.carrier_code || '').toLowerCase() ===
+              String(shipping.carrierType).toLowerCase(),
+          )
+        : null);
 
-    if (parcelCarrier) {
-      const svc = (parcelCarrier.enabledServices || []).find(
-        (s) => s.serviceCode === (selService || shipping.serviceCode)
-      );
-      const acctPrefix = String(parcelCarrier.accountName || '').trim().split(/\s+/)[0];
-      const carrierCode = String(parcelCarrier.carrierType || shipping.carrierType || '').toUpperCase();
-      const serviceLabel = svc?.serviceName || shipping.serviceCode;
-      return [acctPrefix, carrierCode, serviceLabel].filter(Boolean).join(' - ');
+    const matchedSsService = matchedSsCarrier?.services?.find(
+      (s) => (s.code || s.service_code) === shipping.serviceCode,
+    );
+
+    // 1. Explicit selection from Browse Rates (always show exact chosen service + account)
+    if (shipping.serviceName) {
+      const subtitle =
+        shipping.accountName ||
+        (matchedDivisionCarrier
+          ? [
+              matchedDivisionCarrier.accountName,
+              String(matchedDivisionCarrier.carrierType || '').toUpperCase(),
+            ]
+              .filter(Boolean)
+              .join(' • ')
+          : matchedSsCarrier?.name ||
+            formatServiceCodeLabel(shipping.carrierType));
+
+      return {
+        title: shipping.serviceName,
+        subtitle,
+        dropdownLabel: [subtitle, shipping.serviceName].filter(Boolean).join(' - '),
+        isCustomRate: !isSelectionInDropdown,
+      };
     }
 
+    // 2. Matched active division carrier
+    if (matchedDivisionCarrier) {
+      const svc = (matchedDivisionCarrier.enabledServices || []).find(
+        (s) => s.serviceCode === shipping.serviceCode,
+      );
+      const acctName = String(matchedDivisionCarrier.accountName || '').trim();
+      const carrierCode = String(
+        matchedDivisionCarrier.carrierType || shipping.carrierType || '',
+      ).toUpperCase();
+      const serviceTitle =
+        svc?.serviceName ||
+        matchedSsService?.name ||
+        formatServiceCodeLabel(shipping.serviceCode) ||
+        carrierCode;
+      const subtitle = [acctName, carrierCode].filter(Boolean).join(' • ');
+
+      return {
+        title: serviceTitle,
+        subtitle,
+        dropdownLabel: [acctName.split(/\s+/)[0], carrierCode, serviceTitle]
+          .filter(Boolean)
+          .join(' - '),
+        isCustomRate: !isSelectionInDropdown,
+      };
+    }
+
+    // 3. Matched LTL freight provider
     const freightProvider = activeFreightProviders.find(
-      (fp) => String(fp._id) === selId || `LTL_${fp.providerCode}` === shipping.serviceCode
+      (fp) =>
+        String(fp._id) === String(shipping.carrierId) ||
+        `LTL_${fp.providerCode}` === shipping.serviceCode,
     );
     if (freightProvider) {
-      return `LTL: ${freightProvider.accountName || freightProvider.providerCode}`;
+      const label = `LTL: ${freightProvider.accountName || freightProvider.providerCode}`;
+      return {
+        title: label,
+        subtitle: 'LTL Freight',
+        dropdownLabel: label,
+        isCustomRate: false,
+      };
     }
 
-    const rawCarrier = String(shipping.carrierType || '').trim().split(/\s+/)[0];
-    if (!rawCarrier && !shipping.serviceCode) return 'No Carrier';
-    return `${rawCarrier ? rawCarrier.toUpperCase() : 'No Carrier'}${shipping.serviceCode ? ` - ${shipping.serviceCode}` : ''}`;
+    // 4. Fallback for external / non-division carriers persisted on the order
+    if (shipping.serviceCode || shipping.carrierType) {
+      const title =
+        matchedSsService?.name ||
+        formatServiceCodeLabel(shipping.serviceCode) ||
+        formatServiceCodeLabel(shipping.carrierType);
+      const subtitle =
+        shipping.accountName ||
+        matchedSsCarrier?.name ||
+        (shipping.carrierType ? formatServiceCodeLabel(shipping.carrierType) : '');
+
+      return {
+        title,
+        subtitle: subtitle && subtitle.toLowerCase() !== title.toLowerCase() ? subtitle : '',
+        dropdownLabel: [subtitle, title].filter(Boolean).join(' - '),
+        isCustomRate: Boolean(shipping.serviceCode),
+      };
+    }
+
+    return {
+      title: 'No Carrier',
+      subtitle: '',
+      dropdownLabel: 'No Carrier',
+      isCustomRate: false,
+    };
   }, [
-    resolvedCarrierSelection,
-    activeCarriers,
+    isSelectionInDropdown,
+    matchedDivisionCarrier,
     activeFreightProviders,
+    ssCarriers,
+    shipping.carrierId,
     shipping.carrierType,
     shipping.serviceCode,
+    shipping.shipStationId,
+    shipping.serviceName,
+    shipping.accountName,
   ]);
 
   const displayBoxes = totalBoxesCount !== undefined ? totalBoxesCount : packages?.length || 0;
@@ -180,6 +379,9 @@ export default function ShippingPanel({
   const displayWidth = Number(primaryPkg.width) || 0;
   const displayHeight = Number(primaryPkg.height) || 0;
   const hasDimensions = displayLength > 0 || displayWidth > 0 || displayHeight > 0;
+  const displayPackageBadge = formatPackageLabel(
+    shipping.packageType || primaryPkg.packageCode,
+  );
 
   const [modalLbs, setModalLbs] = useState(0);
   const [modalOz, setModalOz] = useState(0);
@@ -191,9 +393,9 @@ export default function ShippingPanel({
   const [modalHeight, setModalHeight] = useState(0);
 
   useEffect(() => {
-    if (isMetricsModalOpen || isRatesModalOpen) {
+    if (isMetricsModalOpen) {
       document.body.style.overflow = 'hidden';
-    } else {
+    } else if (!isRatesModalOpen) {
       document.body.style.overflow = 'unset';
     }
     return () => {
@@ -227,7 +429,7 @@ export default function ShippingPanel({
         Number(modalBoxes),
         Number(modalCartons),
         Number(modalPallets),
-        newDimensions
+        newDimensions,
       );
       setIsMetricsModalOpen(false);
     } catch (err) {
@@ -237,87 +439,65 @@ export default function ShippingPanel({
     }
   };
 
-  const handleBrowseRates = async () => {
-    if (!shipmentId) {
-      toast.error('Shipment ID Missing', {
-        description: 'Cannot fetch live rates until the order is pushed to ShipStation.',
+  const handleApplyRateFromBrowser = (rate, configUsed) => {
+    const normRateSsId = normalizeSsId(rate.carrierId);
+    const matchedCarrier =
+      activeCarriers.find((c) => normalizeSsId(c.shipStationId) === normRateSsId) ||
+      activeCarriers.find((c) => String(c._id) === String(rate.cobraCarrierId));
+
+    const resolvedShippingCost = Number.isFinite(Number(rate.shipmentCost))
+      ? Number(rate.shipmentCost)
+      : Number(shipping.shippingCost || 0);
+
+    const nextShipping = {
+      carrierId: matchedCarrier?._id || rate.cobraCarrierId || '',
+      carrierType:
+        matchedCarrier?.carrierType ||
+        rate.cobraCarrierType ||
+        rate.carrierCode ||
+        shipping.carrierType,
+      serviceCode: rate.serviceCode,
+      shipStationId: rate.carrierId || matchedCarrier?.shipStationId || '',
+      shippingCost: resolvedShippingCost,
+      serviceName: rate.serviceName || formatServiceCodeLabel(rate.serviceCode),
+      accountName:
+        rate.accountName ||
+        rate.carrierFriendlyName ||
+        matchedCarrier?.accountName ||
+        '',
+      packageType: configUsed?.packageCode || rate.packageType || 'package',
+    };
+
+    setShipping((prev) => ({
+      ...prev,
+      ...nextShipping,
+    }));
+
+    if (onRateApplied) {
+      onRateApplied(nextShipping);
+    }
+
+    if (onUpdateFulfillmentData && configUsed) {
+      onUpdateFulfillmentData({
+        isResidential: Boolean(configUsed.isResidential),
+        confirmation: configUsed.confirmation || 'none',
+        ...(configUsed.warehouseId ? { shipFromId: configUsed.warehouseId } : {}),
       });
-      return;
     }
 
-    setIsRatesModalOpen(true);
-    setIsFetchingRates(true);
-
-    try {
-      let extractedCarrierIds = activeCarriers
-        .map((c) => c.shipStationId)
-        .filter(Boolean);
-
-      try {
-        const shoppers = await dispatch(fetchRateShoppers()).unwrap();
-        const shopperCarrierIds = [
-          ...new Set(
-            (shoppers || []).flatMap(
-              (s) => s.services?.map((svc) => svc.carrier_id) || []
-            )
-          ),
-        ].filter(Boolean);
-
-        if (shopperCarrierIds.length > 0) {
-          extractedCarrierIds = [
-            ...new Set([...extractedCarrierIds, ...shopperCarrierIds]),
-          ];
-        }
-      } catch (shopperErr) {
-        console.warn('Rate shoppers lookup skipped:', shopperErr);
-      }
-
-      await dispatch(
-        fetchRatesWithShipmentId({
-          shipmentId,
-          rateOptions: { carrier_ids: extractedCarrierIds },
-        })
-      ).unwrap();
-    } catch (err) {
-      console.error('Rate fetching failed:', err);
-      toast.error('Rate Fetch Error', { description: 'Failed to retrieve live rates.' });
-    } finally {
-      setIsFetchingRates(false);
-    }
-  };
-
-  const handleSelectRate = (serviceCode) => {
-    let matchedCarrierId = shipping.carrierId;
-    let matchedCarrierType = shipping.carrierType;
-    let matchedShipStationId = shipping.shipStationId || '';
-
-    const parentCarrier =
-      activeCarriers.find((c) =>
-        (c.enabledServices || []).some((s) => s.isActive && s.serviceCode === serviceCode)
-      ) ||
-      activeCarriers.find((c) =>
-        (c.enabledServices || []).some((s) => s.serviceCode === serviceCode)
-      );
-
-    if (parentCarrier) {
-      matchedCarrierId = parentCarrier._id;
-      matchedCarrierType = parentCarrier.carrierType;
-      matchedShipStationId = parentCarrier.shipStationId || '';
+    if (onApplyRateConfig && configUsed) {
+      onApplyRateConfig(configUsed);
     }
 
-    setShipping({
-      ...shipping,
-      carrierId: matchedCarrierId,
-      carrierType: matchedCarrierType,
-      serviceCode,
-      shipStationId: matchedShipStationId,
-    });
+    toast.success(
+      `Shipping method set to ${nextShipping.serviceName} ($${resolvedShippingCost.toFixed(2)})`,
+    );
 
+    // Switch back to summary view so the user immediately sees the newly selected method & cost
+    setEditingLogistics(false);
     setIsRatesModalOpen(false);
-    dispatch(clearShipmentRates());
   };
 
-  // Helper to visually display manual weight adjustments
   const renderAdjustmentBadge = () => {
     if (!manuallyAdjustedWeightOunces) return null;
     const isPositive = manuallyAdjustedWeightOunces > 0;
@@ -340,313 +520,203 @@ export default function ShippingPanel({
     );
   };
 
-  const modals = (
-    <>
-      <AnimatePresence>
-        {isMetricsModalOpen && (
-          <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm"
-              onClick={() => {
-                if (!isSavingMetrics) setIsMetricsModalOpen(false);
-              }}
-            />
+  const metricsModal = (
+    <AnimatePresence>
+      {isMetricsModalOpen && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm"
+            onClick={() => {
+              if (!isSavingMetrics) setIsMetricsModalOpen(false);
+            }}
+          />
 
-            <motion.div
-              initial={{ scale: 0.95, opacity: 0, y: 10 }}
-              animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.95, opacity: 0, y: 10 }}
-              transition={{ type: 'spring', duration: 0.4 }}
-              className="relative w-full max-w-md bg-white/95 backdrop-blur-2xl border border-white/50 p-6 sm:p-8 rounded-[2rem] shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar"
-            >
-              <div className="flex justify-between items-center mb-6 border-b border-slate-100 pb-4">
-                <div>
-                  <h2 className="text-xl font-black text-slate-900 tracking-tight flex items-center gap-2">
-                    <Weight size={20} className="text-brand-gold" /> Edit Metrics
-                  </h2>
-                  <div className="flex items-center gap-2 mt-1">
-                    <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
-                      Update logistics data manually
-                    </p>
-                    {manuallyAdjustedWeightOunces !== 0 && (
-                      <span
-                        className={`text-[8px] px-1.5 py-0.5 rounded font-black uppercase tracking-widest ${
-                          manuallyAdjustedWeightOunces > 0
-                            ? 'bg-amber-100 text-amber-600'
-                            : 'bg-blue-100 text-blue-600'
-                        }`}
-                      >
-                        {manuallyAdjustedWeightOunces > 0 ? '+' : '-'}{' '}
-                        {Math.floor(Math.abs(manuallyAdjustedWeightOunces) / 16)}lb{' '}
-                        {Math.round(Math.abs(manuallyAdjustedWeightOunces) % 16)}oz adj.
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <button
-                  onClick={() => setIsMetricsModalOpen(false)}
-                  disabled={isSavingMetrics}
-                  className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-full transition-colors disabled:opacity-50"
-                >
-                  <X size={16} />
-                </button>
-              </div>
-
-              <div className="grid grid-cols-2 gap-4 mb-6">
-                <div className="col-span-1">
-                  <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
-                    Total Weight (Lbs)
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    disabled={isSavingMetrics}
-                    className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
-                    value={modalLbs}
-                    onChange={(e) => setModalLbs(e.target.value)}
-                  />
-                </div>
-
-                <div className="col-span-1">
-                  <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
-                    Total Weight (Oz)
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    max="15"
-                    step="1"
-                    disabled={isSavingMetrics}
-                    className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
-                    value={modalOz}
-                    onKeyDown={(e) => {
-                      if (
-                        e.key === '.' ||
-                        e.key === 'e' ||
-                        e.key === 'E' ||
-                        e.key === '+' ||
-                        e.key === '-'
-                      ) {
-                        e.preventDefault();
-                      }
-                    }}
-                    onChange={(e) => {
-                      let val = parseInt(e.target.value, 10);
-                      if (isNaN(val)) val = 0;
-                      if (val > 15) val = 15;
-                      if (val < 0) val = 0;
-                      setModalOz(val);
-                    }}
-                  />
-                </div>
-
-                {/* Package Dimensions (L x W x H in inches) */}
-                <div className="col-span-2 border-t border-slate-100 pt-4">
-                  <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 flex items-center gap-1.5">
-                    <Ruler size={12} className="text-brand-gold" /> Package Dimensions (L × W × H in)
-                  </label>
-                  <div className="grid grid-cols-3 gap-2.5">
-                    {[
-                      { label: 'L', val: modalLength, setter: setModalLength },
-                      { label: 'W', val: modalWidth, setter: setModalWidth },
-                      { label: 'H', val: modalHeight, setter: setModalHeight },
-                    ].map(({ label, val, setter }) => (
-                      <div
-                        key={label}
-                        className="flex items-center bg-slate-50 border border-slate-200 rounded-xl focus-within:border-brand-gold focus-within:ring-2 focus-within:ring-brand-gold/20 overflow-hidden transition-all"
-                      >
-                        <span className="text-[10px] font-black text-slate-400 pl-2.5 select-none">
-                          {label}
-                        </span>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          disabled={isSavingMetrics}
-                          value={val}
-                          onChange={(e) => setter(e.target.value)}
-                          className="w-full min-w-0 bg-transparent px-1.5 py-2.5 text-sm font-bold text-slate-900 outline-none text-center disabled:opacity-50"
-                          placeholder="0"
-                        />
-                        <span className="text-[10px] font-bold text-slate-400 pr-2.5 select-none">
-                          in
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="col-span-2 border-t border-slate-100 pt-4">
-                  <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
-                    Total Boxes / Parcels
-                  </label>
-                  <input
-                    type="number"
-                    min="1"
-                    disabled={isSavingMetrics}
-                    className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
-                    value={modalBoxes}
-                    onChange={(e) => setModalBoxes(e.target.value)}
-                  />
-                </div>
-
-                <div className="col-span-1">
-                  <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
-                    Cartons
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    disabled={isSavingMetrics}
-                    className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
-                    value={modalCartons}
-                    onChange={(e) => setModalCartons(e.target.value)}
-                  />
-                </div>
-
-                <div className="col-span-1">
-                  <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
-                    Pallets
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    disabled={isSavingMetrics}
-                    className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
-                    value={modalPallets}
-                    onChange={(e) => setModalPallets(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              <div className="pt-2 flex gap-3">
-                <button
-                  type="button"
-                  disabled={isSavingMetrics}
-                  onClick={() => setIsMetricsModalOpen(false)}
-                  className="flex-1 px-4 py-3.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl text-xs font-black uppercase tracking-wider transition-colors disabled:opacity-50"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={isSavingMetrics}
-                  onClick={handleSaveMetrics}
-                  className="flex-[2] flex justify-center items-center gap-2 px-4 py-3.5 bg-slate-900 hover:bg-slate-800 text-brand-gold rounded-xl text-xs font-black uppercase tracking-wider shadow-lg shadow-slate-900/20 transition-all active:scale-95 disabled:opacity-70 disabled:active:scale-100"
-                >
-                  {isSavingMetrics ? (
-                    <Loader2 size={16} className="animate-spin text-brand-gold" />
-                  ) : null}
-                  {isSavingMetrics ? 'Saving...' : 'Save Metrics'}
-                </button>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-      <AnimatePresence>
-        {isRatesModalOpen && (
-          <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm"
-              onClick={() => {
-                if (!isFetchingRates) {
-                  setIsRatesModalOpen(false);
-                  dispatch(clearShipmentRates());
-                }
-              }}
-            />
-
-            <motion.div
-              initial={{ scale: 0.95, opacity: 0, y: 10 }}
-              animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.95, opacity: 0, y: 10 }}
-              transition={{ type: 'spring', duration: 0.4 }}
-              className="relative w-full max-w-lg bg-white/95 backdrop-blur-2xl border border-white/50 p-6 sm:p-8 rounded-[2rem] shadow-2xl flex flex-col max-h-[85vh]"
-            >
-              <div className="flex justify-between items-center mb-6 border-b border-slate-100 pb-4 shrink-0">
-                <div>
-                  <h2 className="text-xl font-black text-slate-900 tracking-tight flex items-center gap-2">
-                    <Truck size={20} className="text-brand-gold" /> Available Rates
-                  </h2>
-                  <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mt-1">
-                    Select a service to update shipping method
+          <motion.div
+            initial={{ scale: 0.95, opacity: 0, y: 10 }}
+            animate={{ scale: 1, opacity: 1, y: 0 }}
+            exit={{ scale: 0.95, opacity: 0, y: 10 }}
+            transition={{ type: 'spring', duration: 0.4 }}
+            className="relative w-full max-w-md bg-white/95 backdrop-blur-2xl border border-white/50 p-6 sm:p-8 rounded-[2rem] shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar"
+          >
+            <div className="flex justify-between items-center mb-6 border-b border-slate-100 pb-4">
+              <div>
+                <h2 className="text-xl font-black text-slate-900 tracking-tight flex items-center gap-2">
+                  <Weight size={20} className="text-brand-gold" /> Edit Metrics
+                </h2>
+                <div className="flex items-center gap-2 mt-1">
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
+                    Update logistics data manually
                   </p>
+                  {manuallyAdjustedWeightOunces !== 0 && (
+                    <span
+                      className={`text-[8px] px-1.5 py-0.5 rounded font-black uppercase tracking-widest ${
+                        manuallyAdjustedWeightOunces > 0
+                          ? 'bg-amber-100 text-amber-600'
+                          : 'bg-blue-100 text-blue-600'
+                      }`}
+                    >
+                      {manuallyAdjustedWeightOunces > 0 ? '+' : '-'}{' '}
+                      {Math.floor(Math.abs(manuallyAdjustedWeightOunces) / 16)}lb{' '}
+                      {Math.round(Math.abs(manuallyAdjustedWeightOunces) % 16)}oz adj.
+                    </span>
+                  )}
                 </div>
-                <button
-                  onClick={() => {
-                    setIsRatesModalOpen(false);
-                    dispatch(clearShipmentRates());
-                  }}
-                  disabled={isFetchingRates}
-                  className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  <X size={16} />
-                </button>
+              </div>
+              <button
+                onClick={() => setIsMetricsModalOpen(false)}
+                disabled={isSavingMetrics}
+                className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-full transition-colors disabled:opacity-50"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4 mb-6">
+              <div className="col-span-1">
+                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
+                  Total Weight (Lbs)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  disabled={isSavingMetrics}
+                  className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
+                  value={modalLbs}
+                  onChange={(e) => setModalLbs(e.target.value)}
+                />
               </div>
 
-              <div className="overflow-y-auto pr-2 custom-scrollbar flex-1 min-h-[300px]">
-                {isFetchingRates || shipmentRatesStatus === 'loading' ? (
-                  <div className="flex flex-col items-center justify-center h-full space-y-3 py-10">
-                    <Loader2 className="animate-spin text-brand-gold" size={32} />
-                    <p className="text-xs font-black tracking-widest uppercase text-slate-400">
-                      Fetching Live Rates...
-                    </p>
-                  </div>
-                ) : shipmentRates.length > 0 ? (
-                  <div className="space-y-3 pb-4">
-                    {shipmentRates.map((rate, index) => (
-                      <div
-                        key={`${rate.serviceCode}-${index}`}
-                        onClick={() => handleSelectRate(rate.serviceCode)}
-                        className="group flex flex-col sm:flex-row sm:items-center justify-between p-4 rounded-xl border border-slate-200 bg-white hover:border-brand-gold hover:shadow-md cursor-pointer transition-all active:scale-[0.98]"
-                      >
-                        <div className="mb-2 sm:mb-0">
-                          <p className="text-sm font-bold text-slate-900">{rate.serviceName}</p>
-                          <div className="flex items-center gap-3 mt-1 text-[11px] font-medium text-slate-500">
-                            <span className="flex items-center gap-1.5 bg-slate-50 px-2 py-1 rounded-md uppercase">
-                              <Truck size={12} className="text-slate-400" />
-                              {rate.carrierFriendlyName || 'Carrier'}
-                            </span>
-                            {rate.transitDays && (
-                              <span className="flex items-center gap-1.5 bg-slate-50 px-2 py-1 rounded-md">
-                                <Clock size={12} className="text-slate-400" />
-                                {rate.transitDays} Days
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1 text-base font-black text-brand-gold bg-brand-gold/10 px-3 py-1.5 rounded-lg shrink-0">
-                          <DollarSign size={14} />
-                          {Number(rate.shipmentCost).toFixed(2)}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center justify-center h-full space-y-3 py-10 text-center">
-                    <AlertTriangle size={32} className="text-slate-300" />
-                    <div>
-                      <p className="text-sm font-bold text-slate-700">No Rates Found</p>
-                      <p className="text-[10px] uppercase tracking-widest font-bold text-slate-400 mt-1">
-                        Please ensure the shipping address is valid.
-                      </p>
-                    </div>
-                  </div>
-                )}
+              <div className="col-span-1">
+                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
+                  Total Weight (Oz)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="15"
+                  step="1"
+                  disabled={isSavingMetrics}
+                  className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
+                  value={modalOz}
+                  onKeyDown={(e) => {
+                    if (['.', 'e', 'E', '+', '-'].includes(e.key)) e.preventDefault();
+                  }}
+                  onChange={(e) => {
+                    let val = parseInt(e.target.value, 10);
+                    if (isNaN(val)) val = 0;
+                    if (val > 15) val = 15;
+                    if (val < 0) val = 0;
+                    setModalOz(val);
+                  }}
+                />
               </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-    </>
+
+              <div className="col-span-2 border-t border-slate-100 pt-4">
+                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 flex items-center gap-1.5">
+                  <Ruler size={12} className="text-brand-gold" /> Package Dimensions (L × W × H in)
+                </label>
+                <div className="grid grid-cols-3 gap-2.5">
+                  {[
+                    { label: 'L', val: modalLength, setter: setModalLength },
+                    { label: 'W', val: modalWidth, setter: setModalWidth },
+                    { label: 'H', val: modalHeight, setter: setModalHeight },
+                  ].map(({ label, val, setter }) => (
+                    <div
+                      key={label}
+                      className="flex items-center bg-slate-50 border border-slate-200 rounded-xl focus-within:border-brand-gold focus-within:ring-2 focus-within:ring-brand-gold/20 overflow-hidden transition-all"
+                    >
+                      <span className="text-[10px] font-black text-slate-400 pl-2.5 select-none">
+                        {label}
+                      </span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        disabled={isSavingMetrics}
+                        value={val}
+                        onChange={(e) => setter(e.target.value)}
+                        className="w-full min-w-0 bg-transparent px-1.5 py-2.5 text-sm font-bold text-slate-900 outline-none text-center disabled:opacity-50"
+                        placeholder="0"
+                      />
+                      <span className="text-[10px] font-bold text-slate-400 pr-2.5 select-none">
+                        in
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="col-span-2 border-t border-slate-100 pt-4">
+                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
+                  Total Boxes / Parcels
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  disabled={isSavingMetrics}
+                  className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
+                  value={modalBoxes}
+                  onChange={(e) => setModalBoxes(e.target.value)}
+                />
+              </div>
+
+              <div className="col-span-1">
+                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
+                  Cartons
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  disabled={isSavingMetrics}
+                  className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
+                  value={modalCartons}
+                  onChange={(e) => setModalCartons(e.target.value)}
+                />
+              </div>
+
+              <div className="col-span-1">
+                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
+                  Pallets
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  disabled={isSavingMetrics}
+                  className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
+                  value={modalPallets}
+                  onChange={(e) => setModalPallets(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="pt-2 flex gap-3">
+              <button
+                type="button"
+                disabled={isSavingMetrics}
+                onClick={() => setIsMetricsModalOpen(false)}
+                className="flex-1 px-4 py-3.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl text-xs font-black uppercase tracking-wider transition-colors disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isSavingMetrics}
+                onClick={handleSaveMetrics}
+                className="flex-[2] flex justify-center items-center gap-2 px-4 py-3.5 bg-slate-900 hover:bg-slate-800 text-brand-gold rounded-xl text-xs font-black uppercase tracking-wider shadow-lg shadow-slate-900/20 transition-all active:scale-95 disabled:opacity-70 disabled:active:scale-100"
+              >
+                {isSavingMetrics ? (
+                  <Loader2 size={16} className="animate-spin text-brand-gold" />
+                ) : null}
+                {isSavingMetrics ? 'Saving...' : 'Save Metrics'}
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
   );
 
   return (
@@ -656,12 +726,29 @@ export default function ShippingPanel({
           <h3 className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1.5">
             <Truck size={14} /> Shipping Method
           </h3>
-          <button
-            onClick={() => setEditingLogistics(!editingLogistics)}
-            className="text-slate-400 hover:text-brand-gold transition-colors duration-200 shrink-0 bg-white/50 p-1.5 rounded-md border border-slate-100"
-          >
-            {editingLogistics ? <Check size={12} className="text-emerald-600" /> : <Edit2 size={12} />}
-          </button>
+          <div className="flex items-center gap-1.5">
+            {!['Shipped', 'Delivered', 'Billed', 'Cancelled'].includes(orderStatus) && (
+              <button
+                type="button"
+                onClick={() => setIsRatesModalOpen(true)}
+                className="inline-flex items-center gap-1 text-[9px] font-black uppercase tracking-wider text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2 py-1 rounded-md border border-emerald-200/80 transition-colors cursor-pointer"
+                title="Open Rate Browser across all carriers"
+              >
+                <Search size={10} /> Rates
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setEditingLogistics(!editingLogistics)}
+              className="text-slate-400 hover:text-brand-gold transition-colors duration-200 shrink-0 bg-white/50 p-1.5 rounded-md border border-slate-100"
+            >
+              {editingLogistics ? (
+                <Check size={12} className="text-emerald-600" />
+              ) : (
+                <Edit2 size={12} />
+              )}
+            </button>
+          </div>
         </div>
 
         {editingLogistics ? (
@@ -678,28 +765,58 @@ export default function ShippingPanel({
                 className="w-full bg-white p-2.5 rounded-xl text-xs font-bold text-slate-800 border border-slate-200 focus:border-brand-gold outline-none shadow-sm cursor-pointer"
                 value={resolvedCarrierSelection}
                 onChange={(e) => {
-                  const [carrierId, carrierType, serviceCode] = e.target.value.split('|');
-                  const matchedParcel = activeCarriers.find((c) => String(c._id) === String(carrierId));
-                  const matchedFreight = activeFreightProviders.find((fp) => String(fp._id) === String(carrierId));
-                  const resolvedShipStationId =
-                    matchedParcel?.shipStationId || matchedFreight?.shipStationAccountId || '';
+                  const val = e.target.value;
+                  if (val.startsWith('rateBrowser:')) return;
 
-                  setShipping({
-                    ...shipping,
+                  const [carrierId, carrierType, serviceCode] = val.split('|');
+                  const matchedParcel = activeCarriers.find(
+                    (c) => String(c._id) === String(carrierId),
+                  );
+                  const matchedFreight = activeFreightProviders.find(
+                    (fp) => String(fp._id) === String(carrierId),
+                  );
+                  const matchedSvc = (matchedParcel?.enabledServices || []).find(
+                    (s) => s.serviceCode === serviceCode,
+                  );
+                  const resolvedShipStationId =
+                    matchedParcel?.shipStationId ||
+                    matchedFreight?.shipStationAccountId ||
+                    '';
+
+                  const nextManual = {
                     carrierId,
                     carrierType,
                     serviceCode,
                     shipStationId: resolvedShipStationId,
-                  });
+                    serviceName: matchedSvc?.serviceName || '',
+                    accountName:
+                      matchedParcel?.accountName || matchedFreight?.accountName || '',
+                  };
+
+                  setShipping((prev) => ({
+                    ...prev,
+                    ...nextManual,
+                  }));
+
+                  if (onRateApplied) {
+                    onRateApplied(nextManual);
+                  }
                 }}
               >
                 <option value="||">Select Carrier Service...</option>
 
-                {/* Map Active Standard Parcel Carriers (Sorted by orderOfServices) */}
+                {!isSelectionInDropdown && shipping.serviceCode && (
+                  <option value={resolvedCarrierSelection}>
+                    {displayMethod.dropdownLabel} (Rate Browser)
+                  </option>
+                )}
+
                 {activeCarriers.map((carrier) => {
                   const cType = carrier.carrierType || '';
                   const cId = carrier._id || '';
-                  const activeServices = (carrier.enabledServices || []).filter((s) => s.isActive);
+                  const activeServices = (carrier.enabledServices || []).filter(
+                    (s) => s.isActive,
+                  );
                   if (activeServices.length === 0) return null;
 
                   return activeServices.map((service) => (
@@ -713,14 +830,16 @@ export default function ShippingPanel({
                   ));
                 })}
 
-                {/* Map Active LTL Freight Providers */}
                 {activeFreightProviders.map((fp) => {
                   const cId = fp._id;
                   const cType = fp.providerCode;
                   const serviceCode = `LTL_${fp.providerCode}`;
 
                   return (
-                    <option key={`${cId}-${serviceCode}`} value={`${cId}|${cType}|${serviceCode}`}>
+                    <option
+                      key={`${cId}-${serviceCode}`}
+                      value={`${cId}|${cType}|${serviceCode}`}
+                    >
                       LTL FREIGHT: {String(fp.accountName || '').trim().split(/\s+/)[0]} (
                       {fp.providerCode})
                     </option>
@@ -733,38 +852,56 @@ export default function ShippingPanel({
                 placeholder="Manual Tracking Number"
                 className="w-full bg-white p-2.5 rounded-xl text-xs font-bold text-slate-800 border border-slate-200 focus:border-brand-gold outline-none shadow-sm placeholder:text-slate-400 placeholder:font-medium"
                 value={shipping.trackingNumber || ''}
-                onChange={(e) => setShipping({ ...shipping, trackingNumber: e.target.value })}
+                onChange={(e) =>
+                  setShipping({ ...shipping, trackingNumber: e.target.value })
+                }
               />
 
               <button
-                onClick={handleBrowseRates}
-                disabled={isFetchingRates}
-                className="w-full flex items-center justify-center gap-2 bg-slate-900 text-white p-2.5 rounded-xl text-xs font-black uppercase tracking-wider hover:bg-slate-800 transition-colors shadow-md active:scale-95 disabled:opacity-70 disabled:cursor-not-allowed"
+                type="button"
+                onClick={() => setIsRatesModalOpen(true)}
+                className="w-full flex items-center justify-center gap-2 bg-slate-900 text-white p-2.5 rounded-xl text-xs font-black uppercase tracking-wider hover:bg-slate-800 transition-colors shadow-md active:scale-95 cursor-pointer"
               >
-                {isFetchingRates ? (
-                  <Loader2 size={14} className="animate-spin" />
-                ) : (
-                  <Search size={14} />
-                )}
-                {isFetchingRates ? 'Fetching...' : 'Browse Rates'}
+                <Search size={14} /> Browse Rates
               </button>
             </div>
           )
         ) : (
           <div className="text-sm font-bold text-slate-900 min-w-0 flex flex-col justify-between h-full mt-auto">
             <div>
-              <p className="truncate text-slate-800 tracking-tight" title={displayMethodLabel}>
-                {displayMethodLabel}
+              <p
+                className="truncate text-slate-900 font-black tracking-tight"
+                title={displayMethod.dropdownLabel}
+              >
+                {displayMethod.title}
               </p>
-              <p className="text-slate-400 font-medium text-xs mt-1 border-b border-slate-100 pb-2">
-                Cost: ${Number(shipping.shippingCost || 0).toFixed(2)}
-              </p>
+              {displayMethod.subtitle && (
+                <p
+                  className="truncate text-[11px] font-semibold text-slate-500 mt-0.5"
+                  title={displayMethod.subtitle}
+                >
+                  {displayMethod.subtitle}
+                </p>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-1.5 mt-1.5 border-b border-slate-100 pb-2">
+                <span className="text-slate-500 font-bold text-xs tabular-nums">
+                  Cost: ${Number(shipping.shippingCost || 0).toFixed(2)}
+                </span>
+                {displayPackageBadge && (
+                  <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200/80 truncate max-w-[120px]">
+                    {displayPackageBadge}
+                  </span>
+                )}
+              </div>
             </div>
 
             {orderStatus === 'Shipped' && shipping.trackingNumber ? (
               <div className="mt-2">
                 <a
-                  href={generateTrackingLink(shipping.carrierType, shipping.trackingNumber)}
+                  href={generateTrackingLink(
+                    shipping.carrierType,
+                    shipping.trackingNumber,
+                  )}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center justify-between w-full text-blue-600 hover:text-blue-800 text-[10px] font-mono bg-blue-50/50 hover:bg-blue-50 px-2.5 py-1.5 rounded-lg transition-colors border border-blue-100"
@@ -798,6 +935,7 @@ export default function ShippingPanel({
             )}
           </h3>
           <button
+            type="button"
             onClick={handleOpenMetricsModal}
             className="text-slate-400 hover:text-brand-gold transition-colors duration-200 shrink-0 bg-white/50 p-1.5 rounded-md border border-slate-100"
           >
@@ -817,9 +955,13 @@ export default function ShippingPanel({
               <div className="col-span-2">
                 <p className="text-base sm:text-lg font-black text-slate-800 tracking-tight flex items-baseline">
                   {displayLbs}{' '}
-                  <span className="text-[9px] font-bold text-slate-400 mr-1 ml-0.5">lb</span>
+                  <span className="text-[9px] font-bold text-slate-400 mr-1 ml-0.5">
+                    lb
+                  </span>
                   {displayOz}{' '}
-                  <span className="text-[9px] font-bold text-slate-400 ml-0.5">oz</span>
+                  <span className="text-[9px] font-bold text-slate-400 ml-0.5">
+                    oz
+                  </span>
                 </p>
                 <p className="text-slate-400 text-[8px] font-bold mt-0.5 uppercase tracking-wider">
                   Total Wgt
@@ -867,7 +1009,29 @@ export default function ShippingPanel({
         </div>
       </div>
 
-      {typeof document !== 'undefined' ? createPortal(modals, document.body) : modals}
+      {/* ShipStation-Style Rate Browser Modal */}
+      <RateBrowserModal
+        isOpen={isRatesModalOpen}
+        onClose={() => setIsRatesModalOpen(false)}
+        onApplyRate={handleApplyRateFromBrowser}
+        shipmentId={shipmentId}
+        orderId={resolvedOrderId}
+        orderNumber={resolvedOrderNumber}
+        address={resolvedAddress}
+        packages={packages}
+        totalWeightOz={totalItemWeightOz}
+        warehouses={warehouses}
+        selectedShipFromId={selectedShipFromId}
+        isResidentialDefault={isResidential}
+        confirmationDefault={confirmation}
+        activeCarriers={activeCarriers}
+        currentServiceCode={shipping.serviceCode}
+        currentCarrierShipStationId={shipping.shipStationId}
+      />
+
+      {typeof document !== 'undefined'
+        ? createPortal(metricsModal, document.body)
+        : metricsModal}
     </>
   );
 }
