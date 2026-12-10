@@ -11,6 +11,8 @@ import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { useNavigate } from 'react-router-dom';
 import {
+  Download,
+  Hourglass,
   Loader2,
   Search,
   Unlock,
@@ -61,8 +63,18 @@ const ITEMS_PER_PAGE = 50;
 const INITIAL_VISIBLE_ROWS = 25;
 const ROW_BATCH_STEP = 25;
 const MONGO_ID_RE = /^[0-9a-fA-F]{24}$/;
+const BACKORDER_SKUS = new Set(['TD-1200']);
+const AUTO_BACKFILL_COOLDOWN_MS = 60 * 1000;
+
+let lastAutoWooBackfillAt = 0;
 
 const isMongoObjectId = (val) => MONGO_ID_RE.test(String(val || ''));
+
+const normalizeOrderRef = (val) =>
+  String(val || '')
+    .trim()
+    .replace(/^#+/, '')
+    .toLowerCase();
 
 const hasDatabaseOrderId = (order) =>
   !order?.isNetSuite &&
@@ -112,6 +124,8 @@ const getStatusBadgeStyle = (status) => {
     return 'bg-emerald-50 text-emerald-600 border-emerald-200';
   if (['Hold', 'Cancelled'].includes(status))
     return 'bg-rose-50 text-rose-600 border-rose-200';
+  if (status === 'Backorder')
+    return 'bg-orange-50 text-orange-700 border-orange-200';
   if (status === 'Picked') return 'bg-indigo-50 text-indigo-600 border-indigo-200';
   if (status === 'New') return 'bg-blue-50 text-blue-600 border-blue-200';
   if (status === 'Pending') return 'bg-amber-50 text-amber-600 border-amber-200';
@@ -122,6 +136,22 @@ const getSourceBadgeStyle = (source) => {
   if (source === 'NETSUITE') return 'bg-purple-50 text-purple-600 border-purple-200';
   if (source === 'WOOCOMMERCE') return 'bg-sky-50 text-sky-600 border-sky-200';
   return 'bg-slate-100 text-slate-500 border-slate-200';
+};
+
+// Backorder rule: unfulfilled WooCommerce orders containing SKU TD-1200
+const isWooBackorder = (order) => {
+  if (getOrderSourceKey(order) !== 'WOOCOMMERCE') return false;
+
+  const status = order?.status || 'New';
+  if (['Picked', 'Shipped', 'Delivered', 'Billed', 'Cancelled'].includes(status)) {
+    return false;
+  }
+
+  if (!Array.isArray(order?.items) || order.items.length === 0) return false;
+
+  return order.items.some((item) =>
+    BACKORDER_SKUS.has(String(item?.sku || '').trim().toUpperCase()),
+  );
 };
 
 const SOURCE_TABS = [
@@ -138,6 +168,8 @@ const OrderTableRow = memo(function OrderTableRow({
   order,
   divisionName,
   divisionTag,
+  effectiveStatus,
+  isBackorder,
   canViewCosts,
   canReleaseOrder,
   isSelected,
@@ -271,11 +303,18 @@ const OrderTableRow = memo(function OrderTableRow({
       <td className="p-4">
         <span
           className={`px-2.5 py-1 text-[9px] uppercase tracking-wider rounded border shadow-sm font-black flex items-center gap-1.5 w-max ${getStatusBadgeStyle(
-            currentStatus,
+            effectiveStatus,
           )}`}
-          title={order.qtyLimitExceeds ? 'Quantity limit exceeded flag is active.' : ''}
+          title={
+            isBackorder
+              ? 'WooCommerce Backorder (contains SKU TD-1200)'
+              : order.qtyLimitExceeds
+                ? 'Quantity limit exceeded flag is active.'
+                : ''
+          }
         >
-          {currentStatus}
+          {isBackorder && <Hourglass size={10} className="shrink-0" />}
+          {effectiveStatus}
           {order.qtyLimitExceeds && (
             <AlertTriangle size={10} className="shrink-0 text-amber-500" />
           )}
@@ -426,6 +465,7 @@ export default function OrdersPage() {
   const [selectedOrders, setSelectedOrders] = useState([]);
   const [isReleasing, setIsReleasing] = useState(null);
   const [importingShipmentId, setImportingShipmentId] = useState(null);
+  const [isBulkImportingWoo, setIsBulkImportingWoo] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const [filters, setFilters] = useState({
@@ -461,7 +501,106 @@ export default function OrdersPage() {
     currentUser?.showCostsInCp === true ||
     ['admin', 'super_admin'].includes(currentUser?.role);
 
-  // --- 1. Progressive SWR Data Bootstrap (Zero Blocking) ---
+  // O(1) Division & Inventory lookup Maps
+  const divisionsById = useMemo(() => {
+    const map = new Map();
+    divisionsData.forEach((d) => {
+      if (d?._id) map.set(String(d._id), d);
+    });
+    return map;
+  }, [divisionsData]);
+
+  const inventoryBySku = useMemo(() => {
+    const map = new Map();
+    inventoryData.forEach((inv) => {
+      [inv?.sku, inv?.corporateSku, inv?.productCode].forEach((code) => {
+        const norm = String(code || '').trim().toLowerCase();
+        if (norm && !map.has(norm)) map.set(norm, inv);
+      });
+    });
+    return map;
+  }, [inventoryData]);
+
+  const thomasDamboCustomer = useMemo(() => {
+    const envId = import.meta.env.VITE_THOMAS_DAMBO_CUSTOMER_ID;
+    if (envId) {
+      const byId = customersData.find((c) => String(c._id) === String(envId));
+      if (byId) return byId;
+    }
+    return (
+      customersData.find((c) =>
+        String(c.customerName || '').toLowerCase().includes('thomas dambo'),
+      ) || { _id: envId || 'thomas_dambo_woo', customerName: 'Thomas Dambo' }
+    );
+  }, [customersData]);
+
+  const thomasDamboDivision = useMemo(() => {
+    const envDivId = import.meta.env.VITE_THOMAS_DAMBO_DIVISION_ID;
+    if (envDivId && divisionsById.has(String(envDivId))) {
+      return divisionsById.get(String(envDivId));
+    }
+    const custId = thomasDamboCustomer?._id;
+    return (
+      divisionsData.find(
+        (d) =>
+          String(d.customer?._id || d.customer) === String(custId) &&
+          String(d.divisionName || '').toLowerCase().includes('woo'),
+      ) ||
+      divisionsData.find(
+        (d) => String(d.customer?._id || d.customer) === String(custId),
+      ) ||
+      divisionsData.find((d) =>
+        String(d.divisionName || '').toLowerCase().includes('thomas dambo'),
+      ) || {
+        _id: envDivId || 'thomas_dambo_woo_div',
+        divisionName: 'WooCommerce',
+        tagName: '',
+      }
+    );
+  }, [divisionsData, divisionsById, thomasDamboCustomer]);
+
+  // Full store backfill helper (imports ALL unimported store orders including TD-1200 backorders)
+  const triggerStoreBackfill = useCallback(
+    async ({ force = false, silent = false } = {}) => {
+      const resolvedDivisionId = thomasDamboDivision?._id;
+      const resolvedTagName = String(thomasDamboDivision?.tagName || '').trim();
+      const payload = {
+        force,
+        ...(isMongoObjectId(resolvedDivisionId)
+          ? { divisionId: resolvedDivisionId }
+          : {}),
+        ...(resolvedTagName ? { tagName: resolvedTagName } : {}),
+      };
+
+      const res = await api.post(
+        `/shipstation/stores/${encodeURIComponent(THOMAS_DAMBO_WOO_STORE_ID)}/import-all`,
+        payload,
+      );
+      const data = res.data?.data || {};
+      const createdCount = Number(data.createdCount || 0);
+
+      if (createdCount > 0) {
+        dispatch(invalidateShipStationShipmentCache());
+        dispatch(invalidateShipStationStoreShipmentsCache());
+        dispatch(fetchOrders({}));
+        dispatch(fetchInventory());
+        if (!silent) {
+          toast.success(
+            `Imported ${createdCount} WooCommerce ${
+              createdCount === 1 ? 'order' : 'orders'
+            } into COBRA.`,
+          );
+        }
+      } else if (!silent) {
+        toast.info('All WooCommerce store orders are already synced with COBRA.');
+      }
+
+      return data;
+    },
+    [thomasDamboDivision, dispatch],
+  );
+
+  // --- 1. Progressive SWR Data Bootstrap (Fetches ALL statuses including backorders) ---
   useEffect(() => {
     let isMounted = true;
 
@@ -477,12 +616,36 @@ export default function OrdersPage() {
       .catch(() => null);
 
     dispatch(fetchNetSuiteRecords({ recordType: 'orders', forceRefresh: false }));
+
     dispatch(
       fetchShipStationShipmentsByStore({
         storeId: THOMAS_DAMBO_WOO_STORE_ID,
-        params: { shipment_status: 'pending', slim: true },
+        params: { slim: true, fetchAll: true },
       }),
     );
+
+    if (Date.now() - lastAutoWooBackfillAt > AUTO_BACKFILL_COOLDOWN_MS) {
+      lastAutoWooBackfillAt = Date.now();
+      api
+        .post(
+          `/shipstation/stores/${encodeURIComponent(THOMAS_DAMBO_WOO_STORE_ID)}/import-all`,
+          { force: false },
+        )
+        .then((res) => {
+          const createdCount = Number(res.data?.data?.createdCount || 0);
+          if (isMounted && createdCount > 0) {
+            dispatch(invalidateShipStationStoreShipmentsCache());
+            dispatch(fetchOrders({}));
+            dispatch(fetchInventory());
+            toast.success(
+              `Synced ${createdCount} new WooCommerce ${
+                createdCount === 1 ? 'order' : 'orders'
+              } into COBRA.`,
+            );
+          }
+        })
+        .catch(() => null);
+    }
 
     if (customersData.length === 0) dispatch(fetchCustomers());
     if (divisionsData.length === 0) dispatch(fetchDivisions());
@@ -534,69 +697,26 @@ export default function OrdersPage() {
     };
   }, [isEditModalOpen, isPrintModalOpen]);
 
-  // O(1) Division lookup Map
-  const divisionsById = useMemo(() => {
-    const map = new Map();
-    divisionsData.forEach((d) => {
-      if (d?._id) map.set(String(d._id), d);
-    });
-    return map;
-  }, [divisionsData]);
-
-  const thomasDamboCustomer = useMemo(() => {
-    const envId = import.meta.env.VITE_THOMAS_DAMBO_CUSTOMER_ID;
-    if (envId) {
-      const byId = customersData.find((c) => String(c._id) === String(envId));
-      if (byId) return byId;
-    }
-    return (
-      customersData.find((c) =>
-        String(c.customerName || '').toLowerCase().includes('thomas dambo'),
-      ) || { _id: envId || 'thomas_dambo_woo', customerName: 'Thomas Dambo' }
-    );
-  }, [customersData]);
-
-  const thomasDamboDivision = useMemo(() => {
-    const envDivId = import.meta.env.VITE_THOMAS_DAMBO_DIVISION_ID;
-    if (envDivId && divisionsById.has(String(envDivId))) {
-      return divisionsById.get(String(envDivId));
-    }
-    const custId = thomasDamboCustomer?._id;
-    return (
-      divisionsData.find(
-        (d) =>
-          String(d.customer?._id || d.customer) === String(custId) &&
-          String(d.divisionName || '').toLowerCase().includes('woo'),
-      ) ||
-      divisionsData.find(
-        (d) => String(d.customer?._id || d.customer) === String(custId),
-      ) ||
-      divisionsData.find((d) =>
-        String(d.divisionName || '').toLowerCase().includes('thomas dambo'),
-      ) || {
-        _id: envDivId || 'thomas_dambo_woo_div',
-        divisionName: 'WooCommerce',
-        tagName: '',
-      }
-    );
-  }, [divisionsData, divisionsById, thomasDamboCustomer]);
-
   // --- 2. Unified, Deduplicated, Pre-Indexed Order Dataset ---
   const ordersData = useMemo(() => {
-    const importedLegacyNumbers = new Set();
+    const importedNsLegacyNumbers = new Set();
+    const importedWooLegacyNumbers = new Set();
     const importedShipStationIds = new Set();
 
     cobraOrders.forEach((o) => {
-      const legacy = String(o.legacyNumber || '').trim().toLowerCase();
-      if (legacy) importedLegacyNumbers.add(legacy);
+      const src = getOrderSourceKey(o);
+      const legacy = normalizeOrderRef(o.legacyNumber);
+      if (legacy) {
+        if (src === 'NETSUITE') importedNsLegacyNumbers.add(legacy);
+        else if (src === 'WOOCOMMERCE') importedWooLegacyNumbers.add(legacy);
+      }
       const ssId = String(o.shipstationDetails?.orderId || '').trim().toLowerCase();
       if (ssId) importedShipStationIds.add(ssId);
     });
 
     const mappedNsOrders = rawNsOrders
       .filter(
-        (ns) =>
-          !importedLegacyNumbers.has(String(ns.tranid || '').trim().toLowerCase()),
+        (ns) => !importedNsLegacyNumbers.has(normalizeOrderRef(ns.tranid)),
       )
       .map((ns) => {
         const isTransfer = ns.recordtype === 'transferorder';
@@ -638,14 +758,12 @@ export default function OrdersPage() {
         const ssId = String(sh.shipment_id || sh.shipmentId || '')
           .trim()
           .toLowerCase();
-        const wooOrderNo = String(
+        const wooOrderNo = normalizeOrderRef(
           sh.shipment_number || sh.external_shipment_id || sh.shipment_id || '',
-        )
-          .trim()
-          .toLowerCase();
+        );
 
         if (ssId && importedShipStationIds.has(ssId)) return false;
-        if (wooOrderNo && importedLegacyNumbers.has(wooOrderNo)) return false;
+        if (wooOrderNo && importedWooLegacyNumbers.has(wooOrderNo)) return false;
         return Boolean(ssId);
       })
       .map((sh) => {
@@ -658,10 +776,11 @@ export default function OrdersPage() {
         ).toLowerCase();
 
         let cobraStatus = 'New';
-        if (rawStatus === 'cancelled') cobraStatus = 'Cancelled';
+        if (rawStatus === 'cancelled' || rawStatus === 'canceled') cobraStatus = 'Cancelled';
+        else if (rawStatus === 'delivered') cobraStatus = 'Delivered';
         else if (rawStatus === 'label_purchased' || rawStatus === 'shipped')
           cobraStatus = 'Shipped';
-        else if (rawStatus === 'on_hold') cobraStatus = 'Hold';
+        else if (rawStatus === 'on_hold' || rawStatus === 'hold') cobraStatus = 'Hold';
 
         const shipTo = sh.ship_to || {};
         const recipientName =
@@ -732,6 +851,14 @@ export default function OrdersPage() {
     thomasDamboDivision,
   ]);
 
+  const unimportedWooOrders = useMemo(
+    () =>
+      ordersData.filter(
+        (o) => o.isShipStationWoo && o.status !== 'Cancelled',
+      ),
+    [ordersData],
+  );
+
   const indexedOrders = useMemo(() => {
     return ordersData.map((order) => {
       const customerId = String(order.customer?._id || order.customer || '');
@@ -745,6 +872,8 @@ export default function OrdersPage() {
       const orderType = order.orderType || 'WEBORD';
       const orderSource = getOrderSourceKey(order);
       const exactStatus = order.status || 'New';
+      const isBackorder = isWooBackorder(order);
+      const effectiveStatus = isBackorder ? 'Backorder' : exactStatus;
       const shopperKey = getOrderShopperKey(order);
       const shopperLabel = getOrderShopperLabel(order);
       const localDateKey = getLocalDateKey(order.createdAt);
@@ -764,6 +893,7 @@ export default function OrdersPage() {
         order.shippingDetails?.trackingNumber,
         orderType,
         orderSource,
+        isBackorder ? 'backorder' : '',
         ...(Array.isArray(order.items) ? order.items.map((i) => i.sku) : []),
       ]
         .filter(Boolean)
@@ -779,6 +909,8 @@ export default function OrdersPage() {
         orderType,
         orderSource,
         exactStatus,
+        effectiveStatus,
+        isBackorder,
         shopperKey,
         shopperLabel,
         localDateKey,
@@ -804,12 +936,13 @@ export default function OrdersPage() {
 
     if (allSettled && !userChangedStatusRef.current && !fallbackAppliedRef.current) {
       fallbackAppliedRef.current = true;
-      const hasNew = indexedOrders.some((x) => x.exactStatus === 'New');
+      const hasNew = indexedOrders.some((x) => x.effectiveStatus === 'New');
       if (!hasNew) {
-        const hasPending = indexedOrders.some((x) => x.exactStatus === 'Pending');
+        const hasPending = indexedOrders.some((x) => x.effectiveStatus === 'Pending');
+        const hasBackorder = indexedOrders.some((x) => x.effectiveStatus === 'Backorder');
         setFilters((prev) => ({
           ...prev,
-          status: hasPending ? 'Pending' : 'All',
+          status: hasPending ? 'Pending' : hasBackorder ? 'Backorder' : 'All',
         }));
       }
     }
@@ -837,6 +970,7 @@ export default function OrdersPage() {
       All: 0,
       New: 0,
       Pending: 0,
+      Backorder: 0,
       Picked: 0,
       Shipped: 0,
       Hold: 0,
@@ -849,14 +983,20 @@ export default function OrdersPage() {
 
     for (let i = 0; i < indexedOrders.length; i += 1) {
       const item = indexedOrders[i];
-      const { exactStatus, orderSource, hasDbId } = item;
+      const { effectiveStatus, orderSource, hasDbId } = item;
 
-      if (exactStatus === 'New' || exactStatus === 'Pending') kpi.awaiting += 1;
-      else if (exactStatus === 'Picked') kpi.picked += 1;
-      else if (
-        exactStatus === 'Shipped' ||
-        exactStatus === 'Delivered' ||
-        (exactStatus === 'Billed' && hasDbId)
+      if (
+        effectiveStatus === 'New' ||
+        effectiveStatus === 'Pending' ||
+        effectiveStatus === 'Backorder'
+      ) {
+        kpi.awaiting += 1;
+      } else if (effectiveStatus === 'Picked') {
+        kpi.picked += 1;
+      } else if (
+        effectiveStatus === 'Shipped' ||
+        effectiveStatus === 'Delivered' ||
+        (effectiveStatus === 'Billed' && hasDbId)
       ) {
         kpi.shipped += 1;
       }
@@ -891,15 +1031,15 @@ export default function OrdersPage() {
         filters.orderSource === 'All' || orderSource === filters.orderSource;
       const matchesStatus =
         filters.status === 'All' ||
-        (exactStatus === filters.status &&
+        (effectiveStatus === filters.status &&
           (filters.status !== 'Billed' || hasDbId));
 
       if (matchesSource) {
         sCounts.All += 1;
-        if (exactStatus === 'Billed') {
+        if (effectiveStatus === 'Billed') {
           if (hasDbId) sCounts.Billed += 1;
-        } else if (sCounts[exactStatus] !== undefined) {
-          sCounts[exactStatus] += 1;
+        } else if (sCounts[effectiveStatus] !== undefined) {
+          sCounts[effectiveStatus] += 1;
         }
       }
 
@@ -1076,12 +1216,73 @@ export default function OrdersPage() {
     }
   }, [isAllPageSelected, paginatedItems]);
 
+  const handleImportAllWooOrders = async () => {
+    if (isBulkImportingWoo) return;
+    setIsBulkImportingWoo(true);
+    try {
+      await triggerStoreBackfill({ force: true, silent: false });
+      await dispatch(
+        fetchShipStationShipmentsByStore({
+          storeId: THOMAS_DAMBO_WOO_STORE_ID,
+          params: { slim: true, fetchAll: true },
+          forceRefresh: true,
+        }),
+      );
+    } catch (err) {
+      if (err?.response?.status === 404 && unimportedWooOrders.length > 0) {
+        let importedCount = 0;
+        const resolvedDivisionId = thomasDamboDivision?._id;
+        const resolvedTagName = String(thomasDamboDivision?.tagName || '').trim();
+        const importPayload = {
+          ...(isMongoObjectId(resolvedDivisionId)
+            ? { divisionId: resolvedDivisionId }
+            : {}),
+          ...(resolvedTagName ? { tagName: resolvedTagName } : {}),
+        };
+
+        for (const order of unimportedWooOrders) {
+          const sid = order.shipStationShipmentId || order._id;
+          try {
+            const singleRes = await api.post(
+              `/shipstation/shipments/${encodeURIComponent(sid)}/import`,
+              importPayload,
+            );
+            if (singleRes.data?.data?.status === 'created') importedCount += 1;
+          } catch {
+            // Continue importing remaining orders
+          }
+        }
+
+        dispatch(invalidateShipStationShipmentCache());
+        dispatch(invalidateShipStationStoreShipmentsCache());
+        dispatch(fetchOrders({}));
+        dispatch(fetchInventory());
+        toast.success(
+          importedCount > 0
+            ? `Imported ${importedCount} WooCommerce ${
+                importedCount === 1 ? 'order' : 'orders'
+              } into COBRA.`
+            : 'No new WooCommerce orders to import.',
+        );
+      } else {
+        toast.error(
+          err?.response?.data?.message || 'Failed to import WooCommerce store orders.',
+        );
+      }
+    } finally {
+      setIsBulkImportingWoo(false);
+    }
+  };
+
   const handleRefreshOrders = async () => {
     setIsRefreshing(true);
     try {
-      const syncResult = await dispatch(syncShipStationOrders({ force: true }))
-        .unwrap()
-        .catch(() => null);
+      const [syncResult, backfillResult] = await Promise.all([
+        dispatch(syncShipStationOrders({ force: true }))
+          .unwrap()
+          .catch(() => null),
+        triggerStoreBackfill({ force: true, silent: true }).catch(() => null),
+      ]);
 
       await Promise.allSettled([
         dispatch(fetchOrders({})).unwrap(),
@@ -1091,16 +1292,22 @@ export default function OrdersPage() {
         dispatch(
           fetchShipStationShipmentsByStore({
             storeId: THOMAS_DAMBO_WOO_STORE_ID,
-            params: { shipment_status: 'pending', slim: true },
+            params: { slim: true, fetchAll: true },
             forceRefresh: true,
           }),
         ).unwrap(),
       ]);
 
       const updatedCount = Number(syncResult?.syncedCount || 0);
+      const importedCount = Number(backfillResult?.createdCount || 0);
+
+      const summaryParts = [];
+      if (importedCount > 0) summaryParts.push(`${importedCount} imported from WooCommerce`);
+      if (updatedCount > 0) summaryParts.push(`${updatedCount} updated from ShipStation`);
+
       toast.success(
-        updatedCount > 0
-          ? `Orders synced (${updatedCount} updated from ShipStation).`
+        summaryParts.length > 0
+          ? `Orders synced (${summaryParts.join(', ')}).`
           : 'Orders synced.',
       );
     } finally {
@@ -1322,12 +1529,13 @@ export default function OrdersPage() {
           ? o.items.reduce((sum, i) => sum + (Number(i.quantity) || 0), 0)
           : 0;
         const orderSource = getOrderSourceKey(o);
+        const exportStatus = isWooBackorder(o) ? 'Backorder' : o.status || '';
         return [
           o.orderNumber || '',
           o.legacyNumber || '',
           orderSource,
           o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-US') : '',
-          o.status || '',
+          exportStatus,
           o.customer?.customerName || '',
           o.division?.divisionName || '',
           o.user?.email || '',
@@ -1409,16 +1617,6 @@ export default function OrdersPage() {
         14,
         33,
       );
-
-      const inventoryBySku = new Map();
-      inventoryData.forEach((inv) => {
-        const s1 = String(inv.sku || '').trim().toLowerCase();
-        const s2 = String(inv.productCode || '').trim().toLowerCase();
-        const s3 = String(inv.corporateSku || '').trim().toLowerCase();
-        if (s1) inventoryBySku.set(s1, inv);
-        if (s2) inventoryBySku.set(s2, inv);
-        if (s3) inventoryBySku.set(s3, inv);
-      });
 
       const itemMap = {};
       selectedOrderObjects.forEach((order) => {
@@ -1667,7 +1865,10 @@ export default function OrdersPage() {
 
       const eligibleOrders = selectedOrderObjects.filter((order) => {
         const st = order.status || 'New';
-        return hasDatabaseOrderId(order) && (st === 'New' || st === 'Pending');
+        return (
+          hasDatabaseOrderId(order) &&
+          (st === 'New' || st === 'Pending' || st === 'Backorder')
+        );
       });
 
       if (eligibleOrders.length > 0) {
@@ -1777,7 +1978,7 @@ export default function OrdersPage() {
                   (o) =>
                     selectedOrderSet.has(o._id) &&
                     hasDatabaseOrderId(o) &&
-                    (o.status === 'New' || o.status === 'Pending'),
+                    (o.status === 'New' || o.status === 'Pending' || o.status === 'Backorder'),
                 ) ? (
                   <>
                     {' '}
@@ -1871,6 +2072,7 @@ export default function OrdersPage() {
                     >
                       <option value="New">New</option>
                       <option value="Pending">Pending</option>
+                      <option value="Backorder">Backorder</option>
                       <option value="Picked">Picked</option>
                       <option value="Shipped">Shipped</option>
                       <option value="Hold">Hold</option>
@@ -1958,12 +2160,32 @@ export default function OrdersPage() {
               <span className="hidden sm:inline">Syncing stores...</span>
             </span>
           )}
+          {unimportedWooOrders.length > 0 && (
+            <button
+              type="button"
+              onClick={handleImportAllWooOrders}
+              disabled={isBulkImportingWoo || isRefreshing}
+              className="flex items-center justify-center gap-2 bg-sky-600 hover:bg-sky-700 text-white px-4 py-3 rounded-2xl text-xs font-black uppercase tracking-widest transition-all shadow-sm active:scale-95 disabled:opacity-60"
+              title="Import all unimported WooCommerce store orders (including backorders) into COBRA"
+            >
+              {isBulkImportingWoo ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <Download size={14} />
+              )}
+              <span>
+                {isBulkImportingWoo
+                  ? 'Importing...'
+                  : `Import Woo (${unimportedWooOrders.length})`}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={handleRefreshOrders}
-            disabled={isRefreshing}
+            disabled={isRefreshing || isBulkImportingWoo}
             className="flex items-center justify-center gap-2 bg-white border border-slate-200 text-slate-700 px-4 py-3 rounded-2xl text-xs font-black uppercase tracking-widest hover:bg-slate-50 hover:border-slate-300 transition-all shadow-sm active:scale-95 disabled:opacity-60"
-            title="Sync COBRA, ShipStation, NetSuite & WooCommerce orders"
+            title="Sync & import COBRA, ShipStation, NetSuite & WooCommerce orders"
           >
             <RefreshCw
               size={14}
@@ -2292,12 +2514,14 @@ export default function OrdersPage() {
                             order={item.order}
                             divisionName={item.divisionName}
                             divisionTag={item.divisionTag}
+                            effectiveStatus={item.effectiveStatus}
+                            isBackorder={item.isBackorder}
                             canViewCosts={canViewCosts}
                             canReleaseOrder={canReleaseOrder}
                             isSelected={selectedOrderSet.has(item.order._id)}
                             isReleasing={isReleasing === item.order._id}
                             isImportingThis={importingShipmentId === item.order._id}
-                            isAnyImporting={Boolean(importingShipmentId)}
+                            isAnyImporting={Boolean(importingShipmentId) || isBulkImportingWoo}
                             onToggleSelect={toggleSelect}
                             onRowClick={handleRowClick}
                             onRelease={handleReleaseOrder}

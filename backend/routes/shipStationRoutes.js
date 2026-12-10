@@ -25,6 +25,7 @@ import {
   listShipStationWebhooks,
   registerThomasDamboWebhook,
   removeShipStationWebhook,
+  importAllStoreShipments,
 } from '../controllers/shipStationWebhookController.js';
 import { protect, restrictTo } from '../middlewares/authMiddleware.js';
 
@@ -58,6 +59,7 @@ router.delete(
 router.route('/warehouses').get(fetchWarehouses);
 // router.route('/stores').get(fetchStores);
 router.get('/stores/:storeId/shipments', fetchShipmentsByStore);
+router.post('/stores/:storeId/import-all', importAllStoreShipments);
 router.route('/carriers').get(fetchCarriers);
 router.route('/carriers/:carrierId/packages').get(fetchCarrierPackages);
 router.route('/rate-shoppers').get(fetchRateShoppers);
