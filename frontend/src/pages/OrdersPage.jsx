@@ -2160,26 +2160,7 @@ export default function OrdersPage() {
               <span className="hidden sm:inline">Syncing stores...</span>
             </span>
           )}
-          {unimportedWooOrders.length > 0 && (
-            <button
-              type="button"
-              onClick={handleImportAllWooOrders}
-              disabled={isBulkImportingWoo || isRefreshing}
-              className="flex items-center justify-center gap-2 bg-sky-600 hover:bg-sky-700 text-white px-4 py-3 rounded-2xl text-xs font-black uppercase tracking-widest transition-all shadow-sm active:scale-95 disabled:opacity-60"
-              title="Import all unimported WooCommerce store orders (including backorders) into COBRA"
-            >
-              {isBulkImportingWoo ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
-                <Download size={14} />
-              )}
-              <span>
-                {isBulkImportingWoo
-                  ? 'Importing...'
-                  : `Import Woo (${unimportedWooOrders.length})`}
-              </span>
-            </button>
-          )}
+          
           <button
             type="button"
             onClick={handleRefreshOrders}
