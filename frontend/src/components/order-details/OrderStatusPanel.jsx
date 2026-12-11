@@ -4,6 +4,7 @@ import { AlertTriangle, Loader2 } from 'lucide-react';
 const STANDARD_STATUSES = [
   'New',
   'Pending',
+  'Backorder',
   'Picked',
   'Shipped',
   'Hold',
@@ -21,12 +22,20 @@ export default function OrderStatusPanel({
 }) {
   const isCustomStatus =
     orderStatus && !STANDARD_STATUSES.includes(orderStatus);
+  const isBackorder = orderStatus === 'Backorder';
 
   return (
     <div className="bg-white/40 backdrop-blur-2xl border border-white/60 p-5 rounded-3xl flex flex-col justify-between min-h-[130px] transition-all duration-300 shadow-[0_4px_20px_-4px_rgba(0,0,0,0.05)]">
-      <h3 className="text-[10px] font-black uppercase text-slate-400 mb-3 tracking-widest">
-        Order Status
-      </h3>
+      <div className="flex items-center justify-between gap-2 mb-3">
+        <h3 className="text-[10px] font-black uppercase text-slate-400 tracking-widest">
+          Order Status
+        </h3>
+        {isBackorder && (
+          <span className="px-2 py-0.5 rounded-md bg-orange-100 text-orange-700 border border-orange-200 text-[9px] font-black uppercase tracking-wider">
+            Backorder
+          </span>
+        )}
+      </div>
 
       {isLoading ? (
         <div className="flex flex-col items-center justify-center flex-1 py-4 gap-2 bg-slate-50/50 border border-slate-100 rounded-xl shadow-inner">
@@ -40,7 +49,11 @@ export default function OrderStatusPanel({
           <select
             value={orderStatus}
             onChange={(e) => setOrderStatus(e.target.value)}
-            className="w-full bg-white text-xs font-bold px-3 py-2.5 rounded-xl border border-slate-200 cursor-pointer outline-none focus:border-brand-gold transition-all shadow-sm"
+            className={`w-full text-xs font-bold px-3 py-2.5 rounded-xl border cursor-pointer outline-none focus:border-brand-gold transition-all shadow-sm ${
+              isBackorder
+                ? 'bg-orange-50/60 border-orange-300 text-orange-900'
+                : 'bg-white border-slate-200 text-slate-900'
+            }`}
           >
             {isCustomStatus && (
               <option value={orderStatus}>{orderStatus}</option>

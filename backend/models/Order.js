@@ -39,7 +39,7 @@ const orderSchema = new mongoose.Schema(
     user: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
-      required: false, // Kept false to allow guest checkouts & NetSuite imports safely
+      required: false, // Kept false to allow guest checkouts & NetSuite/WooCommerce imports safely
     },
     // Scope this order to a specific division for strict routing and access control
     division: {
@@ -58,10 +58,10 @@ const orderSchema = new mongoose.Schema(
         'Cancelled',
         'Delivered',
         'Billed',
+        'Backorder',
       ],
       default: 'New',
     },
-    // order type, might add woocommerce later
     orderType: {
       type: String,
       enum: ['WEBORD', 'TRANSFER', 'PRODUCTION', 'SCRAP', 'TRADESHOW'],
@@ -140,11 +140,14 @@ const orderSchema = new mongoose.Schema(
       totalProcessingFee: { type: Number, default: 0 },
     },
 
-    // Integration with the Carrier module
+    // Integration with the Carrier module & ShipStation Rate Browser
     shippingDetails: {
       carrierId: { type: mongoose.Schema.Types.ObjectId, ref: 'Carrier' },
       carrierType: { type: String },
       serviceCode: { type: String },
+      serviceName: { type: String, default: '' },
+      accountName: { type: String, default: '' },
+      shipStationId: { type: String, default: '' },
       trackingNumber: { type: String, default: '' },
       shippingCost: { type: Number, default: 0 },
       // Package configuration tracking
@@ -183,7 +186,7 @@ const orderSchema = new mongoose.Schema(
 
 const round2 = (num) => Math.round((Number(num) || 0) * 100) / 100;
 
-// Applies on .save() (createOrder, ShipStation label/shipment saves)
+// Applies on .save() (createOrder, ShipStation label/shipment/split saves)
 orderSchema.pre('save', function () {
   // 1. Calculate Product Subtotal
   if (this.items && this.items.length > 0) {

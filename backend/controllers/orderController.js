@@ -15,6 +15,14 @@ import {
   sendOrderConfirmationEmail,
 } from '../utils/emailService.js';
 
+const BACKORDER_SKUS = new Set(['TD-1200']);
+
+const hasBackorderSku = (items = []) =>
+  Array.isArray(items) &&
+  items.some((item) =>
+    BACKORDER_SKUS.has(String(item?.sku || '').trim().toUpperCase()),
+  );
+
 // Helper to determine the user's access tier
 const getAccessLevel = (user) => {
   if (!user) return 'guest';
@@ -246,7 +254,7 @@ const calculateProcessingFees = async (orderData) => {
   return fees;
 };
 
-// Helper function to generate the sequential order number (safely handles -Rxxxx suffixes)
+// Helper function to generate the sequential order number (safely handles -Rxxxx / -S1 suffixes)
 const generateOrderNumber = async (OrderModel) => {
   const currentYear = new Date().getFullYear();
 
@@ -256,7 +264,7 @@ const generateOrderNumber = async (OrderModel) => {
       $lt: new Date(`${currentYear + 1}-01-01T00:00:00.000Z`),
     },
     orderNumber: { $regex: `^COB-${currentYear}-\\d+` },
-  }).sort({ createdAt: -1 });
+  }).sort({ orderNumber: -1 });
 
   let nextSequence = 135051;
 
@@ -312,7 +320,9 @@ export const createOrder = catchAsync(async (req, res, next) => {
   const customer = await Customer.findById(req.body.customer);
   if (!customer) return next(new AppError('Customer not found.', 404));
 
-  const isNetSuiteOrder = req.body.orderSource === 'NETSUITE';
+  const resolvedOrderSource = req.body.orderSource || 'COBRA';
+  const isCobraOrder = resolvedOrderSource === 'COBRA';
+  const isWooCommerceOrder = resolvedOrderSource === 'WOOCOMMERCE';
 
   // --- AUTOMATED INTERNATIONAL DETECTION ---
   const orderCountry = req.body.shippingAddress?.country;
@@ -345,17 +355,17 @@ export const createOrder = catchAsync(async (req, res, next) => {
   }
 
   // Only enforce UPS Ground pending approval rule on native COBRA orders
-  if (!isNetSuiteOrder && req.body?.shippingDetails?.serviceCode) {
+  if (isCobraOrder && req.body?.shippingDetails?.serviceCode) {
     if (req.body.shippingDetails.serviceCode.toLowerCase() !== 'ups_ground') {
       order.status = 'Pending';
     }
   }
 
-  // --- MONTHLY ORDER LIMIT CHECK (Skip for NetSuite imports) ---
+  // --- MONTHLY ORDER LIMIT CHECK (Native COBRA orders only) ---
   let orderUser = null;
   const targetUserId = req.body.user || (req.user ? req.user._id : null);
 
-  if (!isNetSuiteOrder && targetUserId) {
+  if (isCobraOrder && targetUserId) {
     orderUser = await User.findById(targetUserId);
     if (orderUser && typeof orderUser.orderLimit === 'number') {
       const now = new Date();
@@ -381,13 +391,22 @@ export const createOrder = catchAsync(async (req, res, next) => {
     }
   }
 
+  // Automatically classify unfulfilled WooCommerce orders containing SKU TD-1200 as Backorder
+  if (
+    isWooCommerceOrder &&
+    hasBackorderSku(order.items) &&
+    ['New', 'Pending', 'Hold'].includes(order.status)
+  ) {
+    order.status = 'Backorder';
+  }
+
   await order.save();
 
   // --- EMAIL TRIGGER LOGIC ---
   const recipientName = orderUser?.name || order.shippingAddress?.recipientName;
   const fallbackEmail = orderUser?.email || order.shippingAddress?.email;
 
-  if (fallbackEmail) {
+  if (fallbackEmail && order.status !== 'Backorder') {
     try {
       if (order.status === 'Pending') {
         await sendPendingOrderEmail(
@@ -655,12 +674,13 @@ export const updateOrder = catchAsync(async (req, res, next) => {
     }
   }
 
-  const isNetSuiteOrder =
-    (req.body.orderSource || order.orderSource) === 'NETSUITE';
+  const resolvedOrderSource = req.body.orderSource || order.orderSource || 'COBRA';
+  const isCobraOrder = resolvedOrderSource === 'COBRA';
+  const isWooCommerceOrder = resolvedOrderSource === 'WOOCOMMERCE';
 
   // --- FORCE PENDING STATUS FOR NON-UPS-GROUND SERVICES (Native COBRA orders only) ---
   if (
-    !isNetSuiteOrder &&
+    isCobraOrder &&
     req.body?.status === 'New' &&
     req.body.shippingDetails?.serviceCode
   ) {
@@ -668,17 +688,6 @@ export const updateOrder = catchAsync(async (req, res, next) => {
       req.body.status = 'Pending';
     }
   }
-
-  // --- NORMALIZE & AUTO-STAMP LIFECYCLE TIMESTAMPS ---
-  syncLifecycleTimestamps(req.body, order);
-
-  // --- EVENT CATCH: DETECT STATUS CHANGE TO PENDING ---
-  const isChangingToPending =
-    req.body.status === 'Pending' && order.status !== 'Pending';
-
-  // --- EVENT CATCH: DETECT ANY UPDATE ON A NEW ORDER ---
-  const isStandardUpdate =
-    !isChangingToPending && req.body.status !== 'Cancelled';
 
   const mergedData = {
     ...order.toObject(),
@@ -693,6 +702,45 @@ export const updateOrder = catchAsync(async (req, res, next) => {
     },
     items: req.body.items || order.items,
   };
+
+  // --- BACKORDER SYNC ON LINE-ITEM UPDATES (WOOCOMMERCE + SKU TD-1200) ---
+  if (isWooCommerceOrder && Array.isArray(req.body.items)) {
+    const hadBackorderItem = hasBackorderSku(order.items);
+    const hasBackorderItemNow = hasBackorderSku(mergedData.items);
+    const effectiveNextStatus = req.body.status || order.status;
+
+    if (
+      order.status === 'Backorder' &&
+      !hasBackorderItemNow &&
+      (!req.body.status || req.body.status === 'Backorder')
+    ) {
+      // TD-1200 removed from a Backorder order -> move to New so it can ship
+      req.body.status = 'New';
+      mergedData.status = 'New';
+    } else if (
+      !hadBackorderItem &&
+      hasBackorderItemNow &&
+      ['New', 'Pending'].includes(effectiveNextStatus)
+    ) {
+      // TD-1200 added to an unfulfilled WooCommerce order -> mark Backorder
+      req.body.status = 'Backorder';
+      mergedData.status = 'Backorder';
+    }
+  }
+
+  // --- NORMALIZE & AUTO-STAMP LIFECYCLE TIMESTAMPS ---
+  syncLifecycleTimestamps(req.body, order);
+
+  // --- EVENT CATCH: DETECT STATUS CHANGE TO PENDING ---
+  const isChangingToPending =
+    req.body.status === 'Pending' && order.status !== 'Pending';
+
+  // --- EVENT CATCH: DETECT ANY UPDATE ON AN ACTIVE NON-BACKORDER ORDER ---
+  const effectiveFinalStatus = req.body.status || order.status;
+  const isStandardUpdate =
+    !isChangingToPending &&
+    effectiveFinalStatus !== 'Cancelled' &&
+    effectiveFinalStatus !== 'Backorder';
 
   req.body.isInternational = checkIfInternational(
     mergedData.shippingAddress?.country,

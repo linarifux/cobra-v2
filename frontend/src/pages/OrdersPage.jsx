@@ -11,7 +11,7 @@ import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { useNavigate } from 'react-router-dom';
 import {
-  Download,
+  GitFork,
   Hourglass,
   Loader2,
   Search,
@@ -63,6 +63,7 @@ const ITEMS_PER_PAGE = 50;
 const INITIAL_VISIBLE_ROWS = 25;
 const ROW_BATCH_STEP = 25;
 const MONGO_ID_RE = /^[0-9a-fA-F]{24}$/;
+const SPLIT_ORDER_RE = /-S\d+$/i;
 const BACKORDER_SKUS = new Set(['TD-1200']);
 const AUTO_BACKFILL_COOLDOWN_MS = 60 * 1000;
 
@@ -138,15 +139,16 @@ const getSourceBadgeStyle = (source) => {
   return 'bg-slate-100 text-slate-500 border-slate-200';
 };
 
-// Backorder rule: unfulfilled WooCommerce orders containing SKU TD-1200
+// Backorder rule: explicit Backorder status OR unfulfilled WooCommerce orders containing SKU TD-1200
 const isWooBackorder = (order) => {
-  if (getOrderSourceKey(order) !== 'WOOCOMMERCE') return false;
-
   const status = order?.status || 'New';
   if (['Picked', 'Shipped', 'Delivered', 'Billed', 'Cancelled'].includes(status)) {
     return false;
   }
 
+  if (status === 'Backorder') return true;
+
+  if (getOrderSourceKey(order) !== 'WOOCOMMERCE') return false;
   if (!Array.isArray(order?.items) || order.items.length === 0) return false;
 
   return order.items.some((item) =>
@@ -204,6 +206,7 @@ const OrderTableRow = memo(function OrderTableRow({
   const shopperName = getOrderShopperLabel(order);
   const currentStatus = order.status || 'New';
   const orderSource = getOrderSourceKey(order);
+  const isSplitOrder = SPLIT_ORDER_RE.test(String(order.orderNumber || ''));
 
   return (
     <tr
@@ -239,6 +242,14 @@ const OrderTableRow = memo(function OrderTableRow({
           ) : (
             <span className="text-[8px] font-bold bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded uppercase tracking-widest border border-slate-200">
               {order.orderType}
+            </span>
+          )}
+          {isSplitOrder && (
+            <span
+              className="inline-flex items-center gap-0.5 text-[8px] font-black px-1.5 py-0.5 rounded uppercase tracking-widest bg-indigo-50 text-indigo-700 border border-indigo-200"
+              title="Split Shipment Order"
+            >
+              <GitFork size={8} /> Split
             </span>
           )}
         </div>
@@ -465,7 +476,6 @@ export default function OrdersPage() {
   const [selectedOrders, setSelectedOrders] = useState([]);
   const [isReleasing, setIsReleasing] = useState(null);
   const [importingShipmentId, setImportingShipmentId] = useState(null);
-  const [isBulkImportingWoo, setIsBulkImportingWoo] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const [filters, setFilters] = useState({
@@ -851,14 +861,6 @@ export default function OrdersPage() {
     thomasDamboDivision,
   ]);
 
-  const unimportedWooOrders = useMemo(
-    () =>
-      ordersData.filter(
-        (o) => o.isShipStationWoo && o.status !== 'Cancelled',
-      ),
-    [ordersData],
-  );
-
   const indexedOrders = useMemo(() => {
     return ordersData.map((order) => {
       const customerId = String(order.customer?._id || order.customer || '');
@@ -1215,64 +1217,6 @@ export default function OrdersPage() {
       });
     }
   }, [isAllPageSelected, paginatedItems]);
-
-  const handleImportAllWooOrders = async () => {
-    if (isBulkImportingWoo) return;
-    setIsBulkImportingWoo(true);
-    try {
-      await triggerStoreBackfill({ force: true, silent: false });
-      await dispatch(
-        fetchShipStationShipmentsByStore({
-          storeId: THOMAS_DAMBO_WOO_STORE_ID,
-          params: { slim: true, fetchAll: true },
-          forceRefresh: true,
-        }),
-      );
-    } catch (err) {
-      if (err?.response?.status === 404 && unimportedWooOrders.length > 0) {
-        let importedCount = 0;
-        const resolvedDivisionId = thomasDamboDivision?._id;
-        const resolvedTagName = String(thomasDamboDivision?.tagName || '').trim();
-        const importPayload = {
-          ...(isMongoObjectId(resolvedDivisionId)
-            ? { divisionId: resolvedDivisionId }
-            : {}),
-          ...(resolvedTagName ? { tagName: resolvedTagName } : {}),
-        };
-
-        for (const order of unimportedWooOrders) {
-          const sid = order.shipStationShipmentId || order._id;
-          try {
-            const singleRes = await api.post(
-              `/shipstation/shipments/${encodeURIComponent(sid)}/import`,
-              importPayload,
-            );
-            if (singleRes.data?.data?.status === 'created') importedCount += 1;
-          } catch {
-            // Continue importing remaining orders
-          }
-        }
-
-        dispatch(invalidateShipStationShipmentCache());
-        dispatch(invalidateShipStationStoreShipmentsCache());
-        dispatch(fetchOrders({}));
-        dispatch(fetchInventory());
-        toast.success(
-          importedCount > 0
-            ? `Imported ${importedCount} WooCommerce ${
-                importedCount === 1 ? 'order' : 'orders'
-              } into COBRA.`
-            : 'No new WooCommerce orders to import.',
-        );
-      } else {
-        toast.error(
-          err?.response?.data?.message || 'Failed to import WooCommerce store orders.',
-        );
-      }
-    } finally {
-      setIsBulkImportingWoo(false);
-    }
-  };
 
   const handleRefreshOrders = async () => {
     setIsRefreshing(true);
@@ -2160,11 +2104,11 @@ export default function OrdersPage() {
               <span className="hidden sm:inline">Syncing stores...</span>
             </span>
           )}
-          
+
           <button
             type="button"
             onClick={handleRefreshOrders}
-            disabled={isRefreshing || isBulkImportingWoo}
+            disabled={isRefreshing}
             className="flex items-center justify-center gap-2 bg-white border border-slate-200 text-slate-700 px-4 py-3 rounded-2xl text-xs font-black uppercase tracking-widest hover:bg-slate-50 hover:border-slate-300 transition-all shadow-sm active:scale-95 disabled:opacity-60"
             title="Sync & import COBRA, ShipStation, NetSuite & WooCommerce orders"
           >
@@ -2502,7 +2446,7 @@ export default function OrdersPage() {
                             isSelected={selectedOrderSet.has(item.order._id)}
                             isReleasing={isReleasing === item.order._id}
                             isImportingThis={importingShipmentId === item.order._id}
-                            isAnyImporting={Boolean(importingShipmentId) || isBulkImportingWoo}
+                            isAnyImporting={Boolean(importingShipmentId)}
                             onToggleSelect={toggleSelect}
                             onRowClick={handleRowClick}
                             onRelease={handleReleaseOrder}
