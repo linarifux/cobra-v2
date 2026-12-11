@@ -696,3 +696,18 @@ export const fetchWebhookShipments = async (resourceUrl) => {
 
   return shipments;
 };
+
+
+export const splitShipment = async (shipmentId, splitPayload) => {
+  try {
+    const response = await shipStationAPI.post(
+      `/shipments/${encodeURIComponent(shipmentId)}/split`,
+      splitPayload,
+    );
+    clearShipStationServiceCache('shipments:');
+    return response.data; // { shipment_id, new_shipment_ids: [...] }
+  } catch (error) {
+    handleApiError(error, 'splitShipment');
+  }
+};
+

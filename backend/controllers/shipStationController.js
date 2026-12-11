@@ -2,6 +2,7 @@ import dotenv from "dotenv";
 dotenv.config();
 
 import { executeNetSuiteOrderFulfillment } from "./netsuiteController.js";
+import ProcessingCharge from "../models/ProcessingCharge.js";
 import Order from "../models/Order.js";
 import Division from "../models/Division.js";
 import Inventory from "../models/Inventory.js";
@@ -35,6 +36,7 @@ import {
   getShipmentById,
   getShipments,
   getShipmentsByStoreId,
+  splitShipment,
 } from "../services/shipStationService.js";
 
 const originZip =
@@ -3275,4 +3277,935 @@ export const fetchShipmentsByStore = catchAsync(async (req, res, next) => {
   } catch (error) {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
   }
+});
+
+
+
+// =====================================================================
+// SPLIT SHIPMENT (SHIPSTATION V2 + COBRA ORDER SPLIT)
+// POST /api/v1/shipstation/shipments/:orderId/split
+// =====================================================================
+
+const SPLIT_ALLOWED_SS_STATUSES = new Set([
+  "pending",
+  "awaiting_payment",
+  "on_hold",
+]);
+
+const SPLIT_BACKORDER_SKUS = new Set(["TD-1200"]);
+
+const hasSplitBackorderSku = (items = []) =>
+  Array.isArray(items) &&
+  items.some((item) =>
+    SPLIT_BACKORDER_SKUS.has(String(item?.sku || "").trim().toUpperCase()),
+  );
+
+const orderSchemaSupportsBackorder = () => {
+  const enumValues = Order.schema?.path("status")?.enumValues;
+  return (
+    !Array.isArray(enumValues) ||
+    enumValues.length === 0 ||
+    enumValues.includes("Backorder")
+  );
+};
+
+// Generates unique sequential split order numbers: COB-2026-135125-S1, -S2, ...
+const generateSplitOrderNumber = async (parentOrderNumber) => {
+  const baseNumber = String(parentOrderNumber || "COB")
+    .trim()
+    .replace(/-S\d+$/i, "");
+
+  let seq = 1;
+  let candidate = `${baseNumber}-S${seq}`;
+  while (await Order.exists({ orderNumber: candidate })) {
+    seq += 1;
+    candidate = `${baseNumber}-S${seq}`;
+  }
+  return candidate;
+};
+
+// Recalculates processing fees for split parent & child orders
+const recalculateSplitProcessingFees = async ({
+  customerId,
+  totalWeightOunces,
+  items,
+  totalBoxes = 1,
+  cartoons = 0,
+  pallets = 0,
+  isRushOrder = false,
+  isInternational = false,
+  preloadedConfig = null,
+}) => {
+  let config = preloadedConfig || {};
+  if (!preloadedConfig && customerId) {
+    const dbConfig = await ProcessingCharge.findOne({
+      customer: customerId,
+      isActive: true,
+    }).lean();
+    if (dbConfig) config = dbConfig;
+  }
+
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const weightLbs = (Number(totalWeightOunces) || 0) / 16;
+  const lineItemsCount = Array.isArray(items) ? items.length : 0;
+  const totalPieces = Array.isArray(items)
+    ? items.reduce((sum, i) => sum + (Number(i.quantity) || 0), 0)
+    : 0;
+
+  const baseFee = round2(
+    weightLbs <= 10
+      ? Number(config.baseFeeUpTo10lbs) || 0
+      : Number(config.baseFee11To20lbs) || 0,
+  );
+  const weightSurcharge = round2(
+    weightLbs > 20 ? (weightLbs - 20) * (Number(config.weightSurcharge) || 0) : 0,
+  );
+  const lineItemSurcharge = round2(
+    lineItemsCount > 3
+      ? (lineItemsCount - 3) * (Number(config.lineItemSurcharge) || 0)
+      : 0,
+  );
+  const packageSurcharge = round2(
+    totalBoxes > 1 ? (totalBoxes - 1) * (Number(config.packageSurcharge) || 0) : 0,
+  );
+  const pieceSurcharge = round2(totalPieces * (Number(config.pieceSurcharge) || 0));
+  const cartonSurcharge = round2(
+    (Number(cartoons) || 0) * (Number(config.cartonSurcharge) || 0),
+  );
+  const palletFee = round2(
+    (Number(pallets) || 0) * (Number(config.palletProcessingFee) || 0),
+  );
+  const rushFee = round2(isRushOrder ? Number(config.rushSurcharge) || 0 : 0);
+  const internationalFee = round2(
+    isInternational ? Number(config.internationalSurcharge) || 0 : 0,
+  );
+
+  const totalProcessingFee = round2(
+    baseFee +
+      weightSurcharge +
+      lineItemSurcharge +
+      packageSurcharge +
+      pieceSurcharge +
+      cartonSurcharge +
+      palletFee +
+      rushFee +
+      internationalFee,
+  );
+
+  return {
+    baseFee,
+    weightSurcharge,
+    lineItemSurcharge,
+    packageSurcharge,
+    pieceSurcharge,
+    cartonSurcharge,
+    palletFee,
+    rushFee,
+    internationalFee,
+    totalProcessingFee,
+  };
+};
+
+// Derives box weight & dimensions from inventory specs for each resulting split order
+const buildSplitPackagesForItems = (
+  items,
+  inventoryBySku,
+  packageCode = "package",
+) => {
+  let maxLength = 0;
+  let maxWidth = 0;
+  let stackedHeight = 0;
+  let totalWeightOz = 0;
+
+  items.forEach((item) => {
+    const qty = Math.max(1, Number(item.quantity) || 1);
+    const inv = inventoryBySku.get(String(item.sku || "").trim().toLowerCase());
+    const unitWeight = Number(item.weight ?? inv?.weight ?? 0);
+    totalWeightOz += unitWeight * qty;
+
+    const l = Number(inv?.length || inv?.dimensions?.length || 0);
+    const w = Number(inv?.width || inv?.dimensions?.width || 0);
+    const h = Number(inv?.height || inv?.dimensions?.height || 0);
+
+    if (l > maxLength) maxLength = l;
+    if (w > maxWidth) maxWidth = w;
+    if (h > 0) stackedHeight += h * qty;
+  });
+
+  const resolvedWeightOz = Number((totalWeightOz > 0 ? totalWeightOz : 16).toFixed(2));
+
+  return {
+    totalWeightOunces: resolvedWeightOz,
+    packages: [
+      {
+        packageCode: packageCode || "package",
+        weightInOunces: resolvedWeightOz,
+        length: maxLength > 0 ? Number(maxLength.toFixed(2)) : 10,
+        width: maxWidth > 0 ? Number(maxWidth.toFixed(2)) : 10,
+        height: stackedHeight > 0 ? Number(stackedHeight.toFixed(2)) : 10,
+      },
+    ],
+  };
+};
+
+export const splitOrderShipment = catchAsync(async (req, res, next) => {
+  const { orderId } = req.params;
+  if (!orderId) {
+    return next(new AppError("Order ID or Shipment ID is required.", 400));
+  }
+
+  // Accept either `{ shipments: [{ items: [...] }, ...] }` or single-split `{ items: [...] }`
+  const rawShipmentsInput = Array.isArray(req.body?.shipments)
+    ? req.body.shipments
+    : Array.isArray(req.body?.items)
+      ? [{ items: req.body.items }]
+      : [];
+
+  if (rawShipmentsInput.length === 0) {
+    return next(
+      new AppError(
+        "Provide a non-empty `shipments` array with items and quantities to split.",
+        400,
+      ),
+    );
+  }
+
+  if (rawShipmentsInput.length > 100) {
+    return next(
+      new AppError("Cannot create more than 100 split shipments in a single request.", 400),
+    );
+  }
+
+  // Lookup order by Mongo ObjectId or ShipStation shipment_id
+  const isObjectId = /^[0-9a-fA-F]{24}$/.test(String(orderId));
+  const orderQuery = isObjectId
+    ? { $or: [{ _id: orderId }, { "shipstationDetails.orderId": orderId }] }
+    : { "shipstationDetails.orderId": orderId };
+
+  const parentOrder = await Order.findOne(orderQuery).populate(
+    "division customer",
+  );
+  if (!parentOrder) {
+    return next(new AppError("Order not found in database.", 404));
+  }
+
+  if (
+    ["Shipped", "Delivered", "Billed", "Cancelled"].includes(parentOrder.status)
+  ) {
+    return next(
+      new AppError(
+        `Cannot split an order with status "${parentOrder.status}".`,
+        400,
+      ),
+    );
+  }
+
+  if (parentOrder.shipstationDetails?.labelId) {
+    return next(
+      new AppError(
+        "Cannot split a shipment after a shipping label has been purchased. Void the label first.",
+        400,
+      ),
+    );
+  }
+
+  const parentItems = Array.isArray(parentOrder.items) ? parentOrder.items : [];
+  const totalParentUnits = parentItems.reduce(
+    (sum, i) => sum + Math.max(0, Number(i.quantity) || 0),
+    0,
+  );
+
+  if (totalParentUnits < 2) {
+    return next(
+      new AppError(
+        "Order must have at least 2 total item units to split (at least 1 unit must stay on the original shipment).",
+        400,
+      ),
+    );
+  }
+
+  // Track COBRA item pool by normalized SKU to validate and build exact remaining/moved line items
+  const cobraItemPool = new Map();
+  parentItems.forEach((item) => {
+    const key = String(item.sku || "").trim().toLowerCase();
+    const qty = Math.max(0, Number(item.quantity) || 0);
+    if (!key || qty <= 0) return;
+
+    if (!cobraItemPool.has(key)) {
+      cobraItemPool.set(key, {
+        sku: item.sku,
+        name: item.name,
+        unitPrice: Number(item.unitPrice) || 0,
+        weight: Number(item.weight) || 0,
+        availableQty: qty,
+        movedQty: 0,
+      });
+    } else {
+      cobraItemPool.get(key).availableQty += qty;
+    }
+  });
+
+  const existingShipmentId = parentOrder.shipstationDetails?.orderId || null;
+  let liveShipment = null;
+  let ssSplitPayload = null;
+  let ssSplitResponse = null;
+
+  // =====================================================================
+  // 1. VALIDATE & BUILD SHIPSTATION SPLIT PAYLOAD (IF LINKED TO SHIPSTATION)
+  // =====================================================================
+  const splitTargetCobraItems = []; // Array<Array<OrderItem>> parallel to rawShipmentsInput
+
+  if (existingShipmentId) {
+    try {
+      liveShipment = await getShipmentById(existingShipmentId);
+    } catch (err) {
+      return next(
+        new AppError(
+          `Could not fetch ShipStation shipment ${existingShipmentId}: ${err.message}`,
+          502,
+        ),
+      );
+    }
+
+    const liveStatus = String(
+      liveShipment?.shipment_status || liveShipment?.shipmentStatus || "",
+    ).toLowerCase();
+
+    if (!SPLIT_ALLOWED_SS_STATUSES.has(liveStatus)) {
+      return next(
+        new AppError(
+          `ShipStation shipment status must be pending, awaiting_payment, or on_hold to split (current: "${liveStatus || "unknown"}").`,
+          400,
+        ),
+      );
+    }
+
+    const salesOrderIds = Array.isArray(liveShipment?.sales_order_ids)
+      ? liveShipment.sales_order_ids.filter(Boolean)
+      : [];
+
+    if (salesOrderIds.length === 0) {
+      return next(
+        new AppError(
+          "This ShipStation shipment is not linked to a sales order (`sales_order_ids` is empty) and cannot be split via ShipStation.",
+          400,
+        ),
+      );
+    }
+
+    const ssItems = Array.isArray(liveShipment?.items) ? liveShipment.items : [];
+    const totalSsUnits = ssItems.reduce(
+      (sum, i) => sum + Math.max(0, Number(i.quantity) || 0),
+      0,
+    );
+
+    if (totalSsUnits < 2) {
+      return next(
+        new AppError(
+          "ShipStation shipment must contain at least 2 total units to split.",
+          400,
+        ),
+      );
+    }
+
+    // Mutable remaining availability per ShipStation item_id
+    const ssItemById = new Map();
+    const ssItemsBySku = new Map();
+
+    ssItems.forEach((ssItem) => {
+      const itemId = String(ssItem.item_id || ssItem.itemId || "").trim();
+      const qty = Math.max(0, Number(ssItem.quantity) || 0);
+      if (!itemId || qty <= 0) return;
+
+      const entry = {
+        itemId,
+        sku: String(ssItem.sku || "").trim(),
+        skuLower: String(ssItem.sku || "").trim().toLowerCase(),
+        name: ssItem.name || "Item",
+        salesOrderId: ssItem.sales_order_id || salesOrderIds[0] || null,
+        remainingQty: qty,
+      };
+      ssItemById.set(itemId, entry);
+
+      if (entry.skuLower) {
+        if (!ssItemsBySku.has(entry.skuLower)) ssItemsBySku.set(entry.skuLower, []);
+        ssItemsBySku.get(entry.skuLower).push(entry);
+      }
+    });
+
+    const movedSalesOrderIds = new Set();
+    let totalMovedSsUnits = 0;
+    const formattedSsShipments = [];
+
+    for (let sIdx = 0; sIdx < rawShipmentsInput.length; sIdx += 1) {
+      const targetShipment = rawShipmentsInput[sIdx];
+      const reqItems = Array.isArray(targetShipment?.items)
+        ? targetShipment.items
+        : [];
+
+      if (reqItems.length === 0) {
+        return next(
+          new AppError(
+            `Split shipment #${sIdx + 1} must include at least one item.`,
+            400,
+          ),
+        );
+      }
+      if (reqItems.length > 200) {
+        return next(
+          new AppError(
+            `Split shipment #${sIdx + 1} exceeds ShipStation's limit of 200 items.`,
+            400,
+          ),
+        );
+      }
+
+      // Deduplicate/aggregate by item_id within a single new shipment (ShipStation requirement)
+      const targetSsQtyByItemId = new Map();
+      const targetCobraQtyBySku = new Map();
+
+      for (const reqItem of reqItems) {
+        const qty = parseInt(reqItem?.quantity, 10);
+        if (!Number.isFinite(qty) || qty < 1) {
+          return next(
+            new AppError("Every split item must have a quantity of at least 1.", 400),
+          );
+        }
+
+        const requestedItemId = String(
+          reqItem?.item_id || reqItem?.itemId || "",
+        ).trim();
+        const requestedSkuLower = String(reqItem?.sku || "").trim().toLowerCase();
+
+        if (requestedItemId) {
+          const ssEntry = ssItemById.get(requestedItemId);
+          if (!ssEntry) {
+            return next(
+              new AppError(
+                `ShipStation item_id "${requestedItemId}" was not found on shipment ${existingShipmentId}.`,
+                400,
+              ),
+            );
+          }
+          if (qty > ssEntry.remainingQty) {
+            return next(
+              new AppError(
+                `Requested quantity (${qty}) for ${ssEntry.sku || requestedItemId} exceeds available quantity (${ssEntry.remainingQty}).`,
+                400,
+              ),
+            );
+          }
+
+          ssEntry.remainingQty -= qty;
+          totalMovedSsUnits += qty;
+          if (ssEntry.salesOrderId) movedSalesOrderIds.add(String(ssEntry.salesOrderId));
+
+          targetSsQtyByItemId.set(
+            ssEntry.itemId,
+            (targetSsQtyByItemId.get(ssEntry.itemId) || 0) + qty,
+          );
+
+          const skuKey = ssEntry.skuLower || requestedSkuLower;
+          if (skuKey) {
+            targetCobraQtyBySku.set(
+              skuKey,
+              (targetCobraQtyBySku.get(skuKey) || 0) + qty,
+            );
+          }
+        } else if (requestedSkuLower) {
+          const candidates = ssItemsBySku.get(requestedSkuLower) || [];
+          const availableSum = candidates.reduce((s, c) => s + c.remainingQty, 0);
+          if (candidates.length === 0 || qty > availableSum) {
+            return next(
+              new AppError(
+                `SKU "${reqItem.sku}" does not have ${qty} available unit(s) on ShipStation shipment ${existingShipmentId} (available: ${availableSum}).`,
+                400,
+              ),
+            );
+          }
+
+          let toAllocate = qty;
+          for (const candidate of candidates) {
+            if (toAllocate <= 0) break;
+            if (candidate.remainingQty <= 0) continue;
+            const take = Math.min(candidate.remainingQty, toAllocate);
+            candidate.remainingQty -= take;
+            toAllocate -= take;
+            totalMovedSsUnits += take;
+            if (candidate.salesOrderId) {
+              movedSalesOrderIds.add(String(candidate.salesOrderId));
+            }
+            targetSsQtyByItemId.set(
+              candidate.itemId,
+              (targetSsQtyByItemId.get(candidate.itemId) || 0) + take,
+            );
+          }
+
+          targetCobraQtyBySku.set(
+            requestedSkuLower,
+            (targetCobraQtyBySku.get(requestedSkuLower) || 0) + qty,
+          );
+        } else {
+          return next(
+            new AppError("Each split item must include either `item_id` or `sku`.", 400),
+          );
+        }
+      }
+
+      if (movedSalesOrderIds.size > 1) {
+        return next(
+          new AppError(
+            "ShipStation requires all items moved in a single split request to belong to the same sales order.",
+            400,
+          ),
+        );
+      }
+
+      formattedSsShipments.push({
+        items: Array.from(targetSsQtyByItemId.entries()).map(
+          ([item_id, quantity]) => ({ item_id, quantity }),
+        ),
+      });
+
+      // Build corresponding COBRA line items for this child order
+      const childOrderItems = [];
+      for (const [skuKey, movedQty] of targetCobraQtyBySku.entries()) {
+        const poolEntry = cobraItemPool.get(skuKey);
+        if (poolEntry) {
+          const deduct = Math.min(poolEntry.availableQty, movedQty);
+          poolEntry.availableQty -= deduct;
+          poolEntry.movedQty += deduct;
+          childOrderItems.push({
+            sku: poolEntry.sku,
+            name: poolEntry.name,
+            quantity: movedQty,
+            unitPrice: poolEntry.unitPrice,
+            totalPrice: Math.round(poolEntry.unitPrice * movedQty * 100) / 100,
+            weight: poolEntry.weight,
+          });
+        } else {
+          const fallbackSs = (ssItemsBySku.get(skuKey) || [])[0];
+          childOrderItems.push({
+            sku: fallbackSs?.sku || skuKey.toUpperCase(),
+            name: fallbackSs?.name || "Item",
+            quantity: movedQty,
+            unitPrice: 0,
+            totalPrice: 0,
+            weight: 0,
+          });
+        }
+      }
+      splitTargetCobraItems.push(childOrderItems);
+    }
+
+    if (totalSsUnits - totalMovedSsUnits < 1) {
+      return next(
+        new AppError(
+          "At least one item unit must remain on the original shipment.",
+          400,
+        ),
+      );
+    }
+
+    ssSplitPayload = { shipments: formattedSsShipments };
+
+    try {
+      ssSplitResponse = await splitShipment(existingShipmentId, ssSplitPayload);
+    } catch (ssErr) {
+      return next(
+        new AppError(`ShipStation Split Failed: ${ssErr.message}`, 400),
+      );
+    }
+  } else {
+    // =====================================================================
+    // 1B. COBRA-ONLY SPLIT (ORDER NOT YET PUSHED TO SHIPSTATION)
+    // =====================================================================
+    let totalMovedUnits = 0;
+
+    for (let sIdx = 0; sIdx < rawShipmentsInput.length; sIdx += 1) {
+      const reqItems = Array.isArray(rawShipmentsInput[sIdx]?.items)
+        ? rawShipmentsInput[sIdx].items
+        : [];
+      if (reqItems.length === 0) {
+        return next(
+          new AppError(
+            `Split shipment #${sIdx + 1} must include at least one item.`,
+            400,
+          ),
+        );
+      }
+
+      const targetCobraQtyBySku = new Map();
+
+      for (const reqItem of reqItems) {
+        const qty = parseInt(reqItem?.quantity, 10);
+        const skuKey = String(reqItem?.sku || "").trim().toLowerCase();
+        if (!skuKey || !Number.isFinite(qty) || qty < 1) {
+          return next(
+            new AppError("Each split item requires a valid `sku` and `quantity >= 1`.", 400),
+          );
+        }
+
+        const poolEntry = cobraItemPool.get(skuKey);
+        if (!poolEntry || qty > poolEntry.availableQty) {
+          return next(
+            new AppError(
+              `SKU "${reqItem.sku}" does not have ${qty} available unit(s) on this order.`,
+              400,
+            ),
+          );
+        }
+
+        poolEntry.availableQty -= qty;
+        poolEntry.movedQty += qty;
+        totalMovedUnits += qty;
+        targetCobraQtyBySku.set(
+          skuKey,
+          (targetCobraQtyBySku.get(skuKey) || 0) + qty,
+        );
+      }
+
+      const childOrderItems = [];
+      for (const [skuKey, movedQty] of targetCobraQtyBySku.entries()) {
+        const poolEntry = cobraItemPool.get(skuKey);
+        childOrderItems.push({
+          sku: poolEntry.sku,
+          name: poolEntry.name,
+          quantity: movedQty,
+          unitPrice: poolEntry.unitPrice,
+          totalPrice: Math.round(poolEntry.unitPrice * movedQty * 100) / 100,
+          weight: poolEntry.weight,
+        });
+      }
+      splitTargetCobraItems.push(childOrderItems);
+    }
+
+    if (totalParentUnits - totalMovedUnits < 1) {
+      return next(
+        new AppError(
+          "At least one item unit must remain on the original order.",
+          400,
+        ),
+      );
+    }
+  }
+
+  // =====================================================================
+  // 2. PRELOAD CUSTOMER INVENTORY & PROCESSING CONFIG FOR RECALCULATION
+  // =====================================================================
+  const customerId = parentOrder.customer?._id || parentOrder.customer;
+  const divisionId = parentOrder.division?._id || parentOrder.division;
+
+  const [customerInventory, processingConfig] = await Promise.all([
+    customerId
+      ? Inventory.find({ customer: customerId }).lean()
+      : Promise.resolve([]),
+    customerId
+      ? ProcessingCharge.findOne({ customer: customerId, isActive: true }).lean()
+      : Promise.resolve(null),
+  ]);
+
+  const inventoryBySku = new Map();
+  customerInventory.forEach((inv) => {
+    [inv.sku, inv.corporateSku, inv.productCode].forEach((code) => {
+      const norm = String(code || "").trim().toLowerCase();
+      if (norm && !inventoryBySku.has(norm)) inventoryBySku.set(norm, inv);
+    });
+  });
+
+  const parentPkgCode =
+    parentOrder.shippingDetails?.packages?.[0]?.packageCode || "package";
+
+  // Fetch refreshed live ShipStation shipments for parent + new_shipment_ids
+  const newSsIds = Array.isArray(ssSplitResponse?.new_shipment_ids)
+    ? ssSplitResponse.new_shipment_ids
+    : [];
+
+  const [refreshedParentSs, ...newLiveShipments] = await Promise.all([
+    existingShipmentId
+      ? getShipmentById(existingShipmentId).catch(() => null)
+      : Promise.resolve(null),
+    ...newSsIds.map((newId) => getShipmentById(newId).catch(() => null)),
+  ]);
+
+  // =====================================================================
+  // 3. UPDATE ORIGINAL PARENT COBRA ORDER WITH REMAINING ITEMS
+  // =====================================================================
+  const remainingParentItems = Array.from(cobraItemPool.values())
+    .filter((entry) => entry.availableQty > 0)
+    .map((entry) => ({
+      sku: entry.sku,
+      name: entry.name,
+      quantity: entry.availableQty,
+      unitPrice: entry.unitPrice,
+      totalPrice: Math.round(entry.unitPrice * entry.availableQty * 100) / 100,
+      weight: entry.weight,
+    }));
+
+  const parentSubtotal =
+    Math.round(
+      remainingParentItems.reduce((sum, i) => sum + Number(i.totalPrice || 0), 0) *
+        100,
+    ) / 100;
+
+  const parentPkgMetrics = buildSplitPackagesForItems(
+    remainingParentItems,
+    inventoryBySku,
+    parentPkgCode,
+  );
+
+  const parentProcessingFees = await recalculateSplitProcessingFees({
+    customerId,
+    totalWeightOunces: parentPkgMetrics.totalWeightOunces,
+    items: remainingParentItems,
+    totalBoxes: parentPkgMetrics.packages.length,
+    cartoons: parentOrder.shippingDetails?.cartoons || 0,
+    pallets: parentOrder.shippingDetails?.pallets || 0,
+    isRushOrder: Boolean(parentOrder.isRushOrder),
+    isInternational: Boolean(parentOrder.isInternational),
+    preloadedConfig: processingConfig,
+  });
+
+  const parentTotalAmount =
+    Math.round(
+      (parentSubtotal + Number(parentProcessingFees.totalProcessingFee || 0)) *
+        100,
+    ) / 100;
+
+  parentOrder.items = remainingParentItems;
+  parentOrder.subtotal = parentSubtotal;
+  parentOrder.processingFees = parentProcessingFees;
+  parentOrder.totalAmount = parentTotalAmount;
+  parentOrder.shippingDetails.shippingCost = 0; // Reset stale pre-split rate
+  parentOrder.shippingDetails.totalBoxes = parentPkgMetrics.packages.length;
+  parentOrder.shippingDetails.totalWeightOunces = parentPkgMetrics.totalWeightOunces;
+  parentOrder.shippingDetails.manuallyAdjustedWeightOunces = 0;
+  parentOrder.shippingDetails.packages = parentPkgMetrics.packages;
+
+  // If TD-1200 backorder item was moved off the parent, release parent from Backorder -> New
+  if (
+    parentOrder.orderSource === "WOOCOMMERCE" &&
+    parentOrder.status === "Backorder" &&
+    !hasSplitBackorderSku(remainingParentItems)
+  ) {
+    parentOrder.status = "New";
+  }
+
+  if (refreshedParentSs) {
+    parentOrder.shipstationDetails = {
+      ...parentOrder.shipstationDetails,
+      orderStatus:
+        refreshedParentSs.shipment_status ||
+        parentOrder.shipstationDetails?.orderStatus ||
+        "pending",
+    };
+  }
+
+  await parentOrder.save();
+
+  // =====================================================================
+  // 4. CREATE NEW CHILD COBRA ORDERS FOR EACH SPLIT SHIPMENT
+  // =====================================================================
+  const createdChildOrders = [];
+  const supportsBackorder = orderSchemaSupportsBackorder();
+  const baseLegacy = String(parentOrder.legacyNumber || "")
+    .trim()
+    .replace(/-S\d+$/i, "");
+
+  for (let idx = 0; idx < splitTargetCobraItems.length; idx += 1) {
+    const childItems = splitTargetCobraItems[idx];
+    const newSsId = newSsIds[idx] || null;
+    const newLiveSs = newLiveShipments[idx] || null;
+
+    const childOrderNumber = await generateSplitOrderNumber(
+      parentOrder.orderNumber,
+    );
+    const splitSuffixMatch = childOrderNumber.match(/(-S\d+)$/i);
+    const splitSuffix = splitSuffixMatch ? splitSuffixMatch[1] : `-S${idx + 1}`;
+    const childLegacyNumber = baseLegacy ? `${baseLegacy}${splitSuffix}` : "";
+
+    const childSubtotal =
+      Math.round(
+        childItems.reduce((sum, i) => sum + Number(i.totalPrice || 0), 0) * 100,
+      ) / 100;
+
+    const childPkgMetrics = buildSplitPackagesForItems(
+      childItems,
+      inventoryBySku,
+      parentPkgCode,
+    );
+
+    const childProcessingFees = await recalculateSplitProcessingFees({
+      customerId,
+      totalWeightOunces: childPkgMetrics.totalWeightOunces,
+      items: childItems,
+      totalBoxes: childPkgMetrics.packages.length,
+      cartoons: 0,
+      pallets: 0,
+      isRushOrder: Boolean(parentOrder.isRushOrder),
+      isInternational: Boolean(parentOrder.isInternational),
+      preloadedConfig: processingConfig,
+    });
+
+    const childTotalAmount =
+      Math.round(
+        (childSubtotal + Number(childProcessingFees.totalProcessingFee || 0)) *
+          100,
+      ) / 100;
+
+    let childStatus = parentOrder.status;
+    if (
+      parentOrder.orderSource === "WOOCOMMERCE" &&
+      hasSplitBackorderSku(childItems) &&
+      supportsBackorder
+    ) {
+      childStatus = "Backorder";
+    } else if (childStatus === "Backorder" && !hasSplitBackorderSku(childItems)) {
+      childStatus = "New";
+    }
+
+    const childOrderDoc = new Order({
+      orderNumber: childOrderNumber,
+      legacyNumber: childLegacyNumber || undefined,
+      orderType: parentOrder.orderType || "WEBORD",
+      orderSource: parentOrder.orderSource || "COBRA",
+      status: childStatus,
+      customer: customerId,
+      division: divisionId,
+      user: parentOrder.user?._id || parentOrder.user || undefined,
+      isRushOrder: Boolean(parentOrder.isRushOrder),
+      isInternational: Boolean(parentOrder.isInternational),
+      notes: [parentOrder.notes, `Split from ${parentOrder.orderNumber}`]
+        .filter(Boolean)
+        .join(" | "),
+      shippingAddress: parentOrder.shippingAddress
+        ? {
+            recipientName: parentOrder.shippingAddress.recipientName,
+            companyName: parentOrder.shippingAddress.companyName || "",
+            email: parentOrder.shippingAddress.email || "",
+            phone: parentOrder.shippingAddress.phone || "",
+            line1: parentOrder.shippingAddress.line1,
+            line2: parentOrder.shippingAddress.line2 || "",
+            city: parentOrder.shippingAddress.city,
+            state: parentOrder.shippingAddress.state,
+            zip: parentOrder.shippingAddress.zip,
+            country: parentOrder.shippingAddress.country || "US",
+          }
+        : undefined,
+      shippingDetails: {
+        carrierId: parentOrder.shippingDetails?.carrierId || undefined,
+        carrierType: parentOrder.shippingDetails?.carrierType || "",
+        serviceCode: parentOrder.shippingDetails?.serviceCode || "",
+        shipStationId: parentOrder.shippingDetails?.shipStationId || "",
+        trackingNumber: "",
+        shippingCost: 0, // Must re-rate after split
+        cartoons: 0,
+        pallets: 0,
+        totalBoxes: childPkgMetrics.packages.length,
+        totalWeightOunces: childPkgMetrics.totalWeightOunces,
+        manuallyAdjustedWeightOunces: 0,
+        packages: childPkgMetrics.packages,
+      },
+      ...(newSsId
+        ? {
+            shipstationDetails: {
+              orderId: newSsId,
+              labelId: null,
+              orderKey:
+                newLiveSs?.shipment_number ||
+                childLegacyNumber ||
+                childOrderNumber,
+              orderStatus:
+                newLiveSs?.shipment_status ||
+                parentOrder.shipstationDetails?.orderStatus ||
+                "pending",
+              externalShipmentId:
+                newLiveSs?.external_shipment_id || childOrderNumber,
+            },
+            shipmentCreatedAt: new Date(),
+          }
+        : {}),
+      items: childItems,
+      subtotal: childSubtotal,
+      processingFees: childProcessingFees,
+      totalAmount: childTotalAmount,
+    });
+
+    await childOrderDoc.save();
+
+    // Ensure division tag is attached to the new ShipStation shipment
+    let appliedDivisionTag = null;
+    if (newSsId) {
+      try {
+        appliedDivisionTag = await syncShipmentDivisionTag(
+          newSsId,
+          childOrderDoc,
+          newLiveSs?.tags || [],
+        );
+      } catch (tagErr) {
+        console.warn(
+          `[ShipStation Split Tag Warning] Child order ${childOrderDoc.orderNumber}:`,
+          tagErr.message,
+        );
+      }
+    }
+
+    // Create Shipment tracker record for the new child order
+    try {
+      await Shipment.create({
+        order: childOrderDoc._id,
+        division: divisionId,
+        currentStatus: newSsId ? "Shipment Created" : "Pending",
+        isShipmentCreated: Boolean(newSsId),
+        isLabelPurchased: false,
+        statusHistory: [
+          {
+            status: newSsId ? "Shipment Created" : "Order Split",
+            notes: `Split from ${parentOrder.orderNumber}${
+              newSsId ? ` (ShipStation ID: ${newSsId})` : ""
+            }.${appliedDivisionTag ? ` [Tag: ${appliedDivisionTag}]` : ""}`,
+          },
+        ],
+      });
+    } catch (trackerErr) {
+      console.warn(
+        `[Shipment Tracker Warning] Split child ${childOrderDoc.orderNumber}:`,
+        trackerErr.message,
+      );
+    }
+
+    createdChildOrders.push(childOrderDoc);
+  }
+
+  // Record split event on parent Shipment tracker
+  try {
+    const childRefs = createdChildOrders.map((c) => c.orderNumber).join(", ");
+    const parentTracker = await Shipment.findOne({ order: parentOrder._id });
+    if (parentTracker) {
+      parentTracker.statusHistory.push({
+        status: "Shipment Split",
+        notes: `Shipment split into new order(s): ${childRefs}.`,
+      });
+      await parentTracker.save();
+    }
+  } catch (trackerErr) {
+    console.warn(
+      `[Shipment Tracker Warning] Split parent ${parentOrder.orderNumber}:`,
+      trackerErr.message,
+    );
+  }
+
+  lastBatchSyncAt = 0;
+
+  res.status(200).json({
+    status: "success",
+    message: `Shipment split successfully into ${createdChildOrders.length} new ${
+      createdChildOrders.length === 1 ? "order" : "orders"
+    }.`,
+    data: {
+      parentOrder,
+      childOrders: createdChildOrders,
+      shipStation: ssSplitResponse || null,
+    },
+  });
 });

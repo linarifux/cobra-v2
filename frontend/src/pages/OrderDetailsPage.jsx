@@ -10,6 +10,9 @@ import {
   ShoppingBag,
   Copy,
   Check,
+  GitFork,
+  ExternalLink,
+  X,
 } from 'lucide-react';
 
 import jsPDF from 'jspdf';
@@ -27,6 +30,7 @@ import {
 } from '../store/slices/netSuiteSlice';
 import {
   fetchShipStationShipmentById,
+  splitShipStationShipment,
   clearSelectedShipment,
   invalidateShipStationShipmentCache
 } from '../store/slices/shipStationSlice';
@@ -42,6 +46,7 @@ import { fetchProcessingChargesByCustomer } from '../store/slices/processingChar
 
 import NotFoundPage from '../pages/NotFoundPage';
 import CreateShipmentModal from '../components/order-details/CreateShipmentModal';
+import SplitShipmentModal from '../components/order-details/SplitShipmentModal';
 
 // Component Imports
 import OrderHeaderActions from '../components/order-details/OrderHeaderActions';
@@ -219,6 +224,11 @@ export default function OrderDetailsPage() {
   const [createShipmentModalOpen, setCreateShipmentModalOpen] = useState(false);
   const [isCreatingShipment, setIsCreatingShipment] = useState(false);
 
+  // --- Split Shipment State ---
+  const [splitModalOpen, setSplitModalOpen] = useState(false);
+  const [isSplittingShipment, setIsSplittingShipment] = useState(false);
+  const [recentSplitOrders, setRecentSplitOrders] = useState([]);
+
   const [isSaving, setIsSaving] = useState(false);
   const [isSyncingShipStation, setIsSyncingShipStation] = useState(false);
   const [isManualSsSyncing, setIsManualSsSyncing] = useState(false);
@@ -295,6 +305,24 @@ export default function OrderDetailsPage() {
     !isLabelPurchased &&
     liveShipStationStatus !== 'label_purchased' &&
     !['Cancelled', 'Shipped', 'Delivered', 'Billed'].includes(orderStatus);
+
+  // Eligibility for Split Shipment (at least 2 saved units, unshipped, no label)
+  const savedTotalItemUnits = useMemo(
+    () =>
+      (Array.isArray(currentOrder?.items) ? currentOrder.items : []).reduce(
+        (sum, item) => sum + Math.max(0, Number(item?.quantity) || 0),
+        0,
+      ),
+    [currentOrder?.items],
+  );
+
+  const canSplitOrder =
+    !isLabelPurchased &&
+    !['Shipped', 'Delivered', 'Billed', 'Cancelled'].includes(orderStatus) &&
+    savedTotalItemUnits >= 2 &&
+    (!isShipmentCreated ||
+      !liveShipStationStatus ||
+      ['pending', 'awaiting_payment', 'on_hold'].includes(liveShipStationStatus));
 
   const isNetSuiteOrder = currentOrder?.orderSource === 'NETSUITE';
   const isWooCommerceOrder = currentOrder?.orderSource === 'WOOCOMMERCE';
@@ -613,6 +641,7 @@ export default function OrderDetailsPage() {
   useEffect(() => {
     setNetSuiteSyncState({ synced: false, error: null });
     setPurchasedLabelId(null);
+    setRecentSplitOrders([]);
     selectedRateMetaRef.current = null;
     if (isValidMongoId) dispatch(fetchOrderById(id));
     return () => {
@@ -904,6 +933,58 @@ export default function OrderDetailsPage() {
     }
 
     updatePackage(pkgId, 'weightInOunces', newTotal);
+  };
+
+  // --- SPLIT SHIPMENT HANDLER ---
+  const handleSplitShipmentSubmit = async (shipmentsPayload) => {
+    if (!currentOrder?._id) return;
+    setIsSplittingShipment(true);
+    try {
+      const result = await dispatch(
+        splitShipStationShipment({
+          orderId: currentOrder._id,
+          shipments: shipmentsPayload,
+        })
+      ).unwrap();
+
+      const createdChildren = Array.isArray(result?.childOrders)
+        ? result.childOrders
+        : [];
+
+      setRecentSplitOrders(createdChildren);
+      setSplitModalOpen(false);
+      selectedRateMetaRef.current = null;
+
+      const createdLabels = createdChildren
+        .map((c) => c.orderNumber)
+        .filter(Boolean)
+        .join(', ');
+
+      toast.success(
+        createdChildren.length > 0
+          ? `Shipment split! Created ${createdLabels}.`
+          : 'Shipment split successfully.'
+      );
+
+      dispatch(invalidateShipStationShipmentCache());
+      await dispatch(fetchOrderById(currentOrder._id));
+      dispatch(fetchOrders({}));
+
+      if (ssOrderId) {
+        dispatch(
+          fetchShipStationShipmentById({
+            shipmentId: ssOrderId,
+            forceRefresh: true,
+          })
+        );
+      }
+    } catch (err) {
+      toast.error('Failed to split shipment', {
+        description: typeof err === 'string' ? err : err?.message || 'Unknown error',
+      });
+    } finally {
+      setIsSplittingShipment(false);
+    }
   };
 
   // Manual retry / push fulfillment to NetSuite
@@ -1844,6 +1925,8 @@ export default function OrderDetailsPage() {
         isShipStationCancelled={isShipStationCancelled}
         isCheckingShipStation={isCheckingShipStation}
         isSyncingNetSuite={isSyncingNetSuite}
+        canSplitOrder={canSplitOrder}
+        onOpenSplitModal={() => setSplitModalOpen(true)}
         handleDeleteOrder={handleDeleteOrder}
         handleCancelOrder={handleCancelOrder}
         handlePrintDocsAndPick={handlePrintDocsAndPick}
@@ -1851,6 +1934,47 @@ export default function OrderDetailsPage() {
         setCreateShipmentModalOpen={setCreateShipmentModalOpen}
         setFulfillOpen={setFulfillOpen}
       />
+
+      {/* Newly Created Split Orders Quick-Open Banner */}
+      {recentSplitOrders.length > 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-2xl border bg-emerald-50/90 border-emerald-200 text-emerald-900 backdrop-blur-xl shadow-sm">
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+            <GitFork size={16} className="text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
+            <div className="text-xs min-w-0">
+              <p className="font-black uppercase tracking-wider text-[10px]">
+                Shipment Split Successfully
+              </p>
+              <div className="flex flex-wrap items-center gap-2 mt-1">
+                {recentSplitOrders.map((child) => (
+                  <button
+                    key={child._id}
+                    type="button"
+                    onClick={() => navigate(`/orders/${child._id}`)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-emerald-200 hover:border-emerald-400 text-emerald-800 font-mono text-[11px] font-black transition-colors cursor-pointer"
+                  >
+                    <span>{child.orderNumber}</span>
+                    {child.status && (
+                      <span className="font-sans text-[9px] uppercase text-emerald-600">
+                        ({child.status})
+                      </span>
+                    )}
+                    <ExternalLink size={11} />
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setRecentSplitOrders([])}
+            className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-100 transition-colors self-end sm:self-center shrink-0 cursor-pointer"
+            title="Dismiss"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* Alert when ShipStation shipment is cancelled */}
       {isShipStationCancelled && (orderStatus === 'Picked' || orderStatus === 'Cancelled') && (
@@ -1960,6 +2084,18 @@ export default function OrderDetailsPage() {
         setCartoonsCount={setCartoonsCount}
         items={items}
         inventoryData={inventoryData}
+      />
+
+      <SplitShipmentModal
+        isOpen={splitModalOpen}
+        onClose={() => setSplitModalOpen(false)}
+        onSubmit={handleSplitShipmentSubmit}
+        isSplitting={isSplittingShipment}
+        orderNumber={currentOrder?.orderNumber}
+        orderSource={currentOrder?.orderSource}
+        orderItems={currentOrder?.items || []}
+        liveShipStationShipment={liveShipStationShipment}
+        isShipmentCreated={isShipmentCreated}
       />
 
       <LabelDrawer
@@ -2170,6 +2306,28 @@ export default function OrderDetailsPage() {
         </div>
 
         <div className="space-y-6">
+          {canSplitOrder && (
+            <div className="bg-white/60 backdrop-blur-2xl border border-white/80 px-4 py-3 rounded-2xl shadow-sm flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+                  Partial Fulfillment
+                </p>
+                <p className="text-xs font-bold text-slate-700 truncate">
+                  {savedTotalItemUnits} units ready to split
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSplitModalOpen(true)}
+                disabled={isSaving || isSplittingShipment}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-brand-gold text-[10px] font-black uppercase tracking-widest shadow-sm transition-all active:scale-95 disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                <GitFork size={13} />
+                <span>Split Shipment</span>
+              </button>
+            </div>
+          )}
+
           <ManifestPanel
             items={items}
             setItems={setItems}

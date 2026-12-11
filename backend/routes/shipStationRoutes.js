@@ -18,6 +18,7 @@ import {
   fetchRatesWithShipmentId,
   fetchRateShoppers,
   fetchFreightProviders,
+  splitOrderShipment,
 } from '../controllers/shipStationController.js';
 import {
   handleShipStationNewOrderWebhook,
@@ -77,6 +78,10 @@ router.post(
   restrictTo('admin', 'super_admin', 'staff'),
   importSingleShipStationShipment,
 );
+
+
+// --- Shipment Splitting ---
+router.post('/shipments/:orderId/split', splitOrderShipment);
 
 // --- Fulfillment & Logistics ---
 router.get('/shipments/:shipmentId', fetchShipmentById);

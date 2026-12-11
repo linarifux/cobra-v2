@@ -442,6 +442,21 @@ export const updateShipStationShipment = createAsyncThunk(
   },
 );
 
+export const splitShipStationShipment = createAsyncThunk(
+  'shipstation/splitShipment',
+  async ({ orderId, shipments }, { rejectWithValue }) => {
+    try {
+      const response = await api.post(
+        `/shipstation/shipments/${encodeURIComponent(orderId)}/split`,
+        { shipments },
+      );
+      return response.data?.data;
+    } catch (error) {
+      return rejectWithValue(extractError(error, 'Failed to split shipment'));
+    }
+  },
+);
+
 export const generateShipStationLabel = createAsyncThunk(
   'shipstation/generateLabel',
   async ({ orderId, fulfillmentData }, { rejectWithValue }) => {
@@ -879,6 +894,22 @@ const shipStationSlice = createSlice({
         state.lastOrderSyncAt = 0;
       })
       .addCase(updateShipStationShipment.rejected, (state, action) => {
+        state.actionStatus = 'failed';
+        state.error = action.payload;
+      })
+
+      .addCase(splitShipStationShipment.pending, (state) => {
+        state.actionStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(splitShipStationShipment.fulfilled, (state) => {
+        state.actionStatus = 'succeeded';
+        state.shipmentsById = {};
+        state.shipmentsByStoreId = {};
+        state.storeShipmentsMetaById = {};
+        state.lastOrderSyncAt = 0;
+      })
+      .addCase(splitShipStationShipment.rejected, (state, action) => {
         state.actionStatus = 'failed';
         state.error = action.payload;
       })
