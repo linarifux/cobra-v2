@@ -8,11 +8,18 @@ import {
   AlertTriangle,
   Check,
   ChevronDown,
+  ChevronUp,
   Info,
   ArrowRight,
   Package,
+  PackageOpen,
   AlertCircle,
   SlidersHorizontal,
+  Truck,
+  ShieldCheck,
+  MapPin,
+  RefreshCw,
+  Building2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import api from '../../utils/api';
@@ -44,6 +51,73 @@ const COUNTRY_OPTIONS = [
   { code: 'GB', label: 'United Kingdom' },
   { code: 'AU', label: 'Australia' },
 ];
+
+const FREIGHT_PROVIDER_NAMES = {
+  WWEX: 'Worldwide Express (WWE LTL)',
+  SPEEDSHIP: 'Worldwide Express (WWE LTL)',
+  WORLDWIDE_EXPRESS: 'Worldwide Express (WWE LTL)',
+  WWE: 'Worldwide Express (WWE LTL)',
+  UNISHIPPERS: 'Unishippers LTL',
+  ESTES: 'Estes Express Lines',
+  FEDEX_FREIGHT: 'FedEx Freight',
+  SAIA: 'Saia LTL Freight',
+  XPO: 'XPO Logistics',
+  OLD_DOMINION: 'Old Dominion Freight Line',
+  ODFL: 'Old Dominion Freight Line',
+  ABF: 'ABF Freight (ArcBest)',
+  ARCBEST: 'ArcBest / ABF Freight',
+  R_AND_L: 'R+L Carriers',
+  RL_CARRIERS: 'R+L Carriers',
+  TFORCE: 'TForce Freight',
+  UPS_FREIGHT: 'TForce Freight',
+  DAYTON: 'Dayton Freight',
+  CENTRAL_TRANSPORT: 'Central Transport',
+  PRIORITY1: 'Priority1 LTL',
+  GLOBALTRANZ: 'GlobalTranz LTL',
+};
+
+// Only classify explicit LTL/freight codes as freight (keeps "UPS by Worldwide Express" as parcel)
+const isFreightCodeOrName = (code = '', name = '') => {
+  const c = String(code || '').trim().toLowerCase();
+  const n = String(name || '').trim().toLowerCase();
+  if (
+    c === 'ups' ||
+    c === 'ups_walleted' ||
+    c === 'fedex' ||
+    c === 'fedex_walleted' ||
+    c === 'stamps_com' ||
+    c === 'usps'
+  ) {
+    return false;
+  }
+  return (
+    c === 'wwex' ||
+    c === 'speedship' ||
+    c === 'worldwide_express' ||
+    c === 'unishippers' ||
+    c.includes('freight') ||
+    c.includes('ltl') ||
+    n.includes('wwe ltl') ||
+    n.includes('ltl') ||
+    n.includes('freight')
+  );
+};
+
+const formatFreightProviderLabel = (code) => {
+  if (!code) return 'LTL Freight';
+  const upper = String(code).trim().toUpperCase();
+  if (FREIGHT_PROVIDER_NAMES[upper]) return FREIGHT_PROVIDER_NAMES[upper];
+  return upper
+    .replace(/[_-]+/g, ' ')
+    .toLowerCase()
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+};
+
+const normalizeSsId = (val) =>
+  String(val || '')
+    .trim()
+    .replace(/^se-/i, '')
+    .toLowerCase();
 
 const normalizeCountryCode = (val) => {
   if (!val) return 'US';
@@ -105,17 +179,46 @@ const formatDeliveryEstimate = (rate) => {
     return String(rate.carrierDeliveryDays);
   }
 
-  return 'Standard Transit';
+  return rate.isFreight ? 'LTL Transit' : 'Standard Transit';
 };
 
-const getCarrierBrand = (carrierCode, carrierName) => {
-  const key = `${carrierCode || ''} ${carrierName || ''}`.toLowerCase();
-  if (key.includes('ups')) {
+const getCarrierBrand = (carrierCode, carrierName, accountName = '', isFreight = false) => {
+  const codeLower = String(carrierCode || '').trim().toLowerCase();
+  const key = `${codeLower} ${carrierName || ''} ${accountName || ''}`.toLowerCase();
+
+  // Check parcel UPS first so "UPS by Worldwide Express" renders with UPS branding
+  if (
+    !isFreight &&
+    (codeLower === 'ups' ||
+      codeLower === 'ups_walleted' ||
+      (key.includes('ups') && !key.includes('ups_freight')))
+  ) {
     return {
       short: 'ups',
       bg: 'bg-[#351c15]',
       text: 'text-[#ffb500]',
       border: 'border-[#5a3226]',
+    };
+  }
+  if (
+    key.includes('wwex') ||
+    key.includes('speedship') ||
+    key.includes('worldwide') ||
+    key.includes('wwe')
+  ) {
+    return {
+      short: 'WWE',
+      bg: 'bg-[#0c4a6e]',
+      text: 'text-[#38bdf8]',
+      border: 'border-sky-800',
+    };
+  }
+  if (key.includes('unishippers')) {
+    return {
+      short: 'UNI',
+      bg: 'bg-[#1e3a8a]',
+      text: 'text-[#fbbf24]',
+      border: 'border-blue-900',
     };
   }
   if (key.includes('usps') || key.includes('stamps')) {
@@ -140,6 +243,14 @@ const getCarrierBrand = (carrierCode, carrierName) => {
       bg: 'bg-[#ffcc00]',
       text: 'text-[#d40511]',
       border: 'border-amber-400',
+    };
+  }
+  if (isFreight) {
+    return {
+      short: 'LTL',
+      bg: 'bg-sky-700',
+      text: 'text-white',
+      border: 'border-sky-800',
     };
   }
   const initials = String(carrierName || carrierCode || 'CR')
@@ -169,20 +280,44 @@ const isExpressService = (rate) => {
   );
 };
 
-function RateCard({ rate, badges = [], isSelected, onSelect, onDoubleClick }) {
-  const brand = getCarrierBrand(rate.carrierCode, rate.carrierFriendlyName);
+function RateCard({
+  rate,
+  badges = [],
+  isSelected,
+  onSelect,
+  onDoubleClick,
+  configuredDimsText = '',
+  configuredWeightText = '',
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const isFreight = Boolean(
+    rate.isFreight ||
+      rate.mode === 'freight' ||
+      isFreightCodeOrName(rate.carrierCode, `${rate.carrierFriendlyName} ${rate.accountName}`),
+  );
+  const brand = getCarrierBrand(
+    rate.carrierCode,
+    rate.carrierFriendlyName,
+    rate.accountName,
+    isFreight,
+  );
   const deliveryText = formatDeliveryEstimate(rate);
-  const hasSurcharges =
-    (rate.insuranceAmount || 0) > 0 ||
-    (rate.confirmationAmount || 0) > 0 ||
-    (rate.otherAmount || 0) > 0;
 
-  const accountSubtitle = [
-    rate.accountName || rate.carrierFriendlyName,
-    rate.accountNumber ? `Account #: ${rate.accountNumber}` : '',
-  ]
-    .filter(Boolean)
-    .join(' • ');
+  const baseCost = Number(rate.shippingAmount || 0);
+  const insuranceCost = Number(rate.insuranceAmount || 0);
+  const confirmationCost = Number(rate.confirmationAmount || 0);
+  const otherCost = Number(rate.otherAmount || 0);
+  const totalCost = Number(rate.shipmentCost || 0);
+
+  const hasSurcharges =
+    insuranceCost > 0 || confirmationCost > 0 || otherCost > 0;
+
+  const displayAccountName =
+    rate.accountName || rate.carrierFriendlyName || 'ShipStation Account';
+  const accountNickname = String(rate.accountNickname || rate.nickname || '').trim();
+  const showDistinctCarrierName =
+    rate.carrierFriendlyName &&
+    rate.carrierFriendlyName.toLowerCase() !== displayAccountName.toLowerCase();
 
   return (
     <div
@@ -194,9 +329,9 @@ function RateCard({ rate, badges = [], isSelected, onSelect, onDoubleClick }) {
           : 'border-slate-200 bg-white hover:border-slate-300 hover:shadow-sm'
       }`}
     >
-      {/* ShipStation-style Dark Navy Highlight Header Pills */}
-      {badges.length > 0 && (
-        <div className="flex items-center gap-1.5 px-3 pt-2 pb-0.5">
+      {/* Top Highlight & Account Banner */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-2.5 pb-1 border-b border-slate-100/80 bg-slate-50/50">
+        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
           {badges.map((badge) => (
             <span
               key={badge.label}
@@ -207,23 +342,55 @@ function RateCard({ rate, badges = [], isSelected, onSelect, onDoubleClick }) {
               <Info size={10} className="opacity-75" />
             </span>
           ))}
+          <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-slate-700 truncate">
+            <Building2 size={11} className="text-slate-400 shrink-0" />
+            <span className="truncate">{displayAccountName}</span>
+          </span>
+          {rate.accountNumber && (
+            <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-white border border-slate-200 text-slate-600">
+              Acct: {rate.accountNumber}
+            </span>
+          )}
         </div>
-      )}
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {isFreight ? (
+            <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-200">
+              LTL Freight
+            </span>
+          ) : (
+            <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">
+              Parcel
+            </span>
+          )}
+          {rate.isCustomerCarrier && (
+            <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200/80">
+              ★ Division Account
+            </span>
+          )}
+        </div>
+      </div>
 
       <div className="px-4 py-3 flex items-center justify-between gap-4">
-        {/* Left: Branded Carrier Tile + Service & Account Metadata */}
-        <div className="flex items-center gap-3.5 min-w-0 flex-1">
+        {/* Left: Branded Carrier Tile + Service & Specs */}
+        <div className="flex items-start gap-3.5 min-w-0 flex-1">
           <div
-            className={`w-10 h-10 rounded-lg border ${brand.bg} ${brand.text} ${brand.border} flex items-center justify-center font-black text-[11px] tracking-tight shrink-0 shadow-2xs select-none`}
+            className={`w-10 h-10 rounded-lg border ${brand.bg} ${brand.text} ${brand.border} flex items-center justify-center font-black text-[11px] tracking-tight shrink-0 shadow-2xs select-none mt-0.5`}
           >
             {brand.short}
           </div>
 
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">
+            {/* Service Name + Code */}
+            <div className="flex flex-wrap items-center gap-1.5">
               <p className="text-[13px] font-extrabold text-slate-900 truncate">
                 {rate.serviceName}
               </p>
+              {rate.serviceCode && (
+                <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 border border-slate-200/80">
+                  {rate.serviceCode}
+                </span>
+              )}
               {isSelected && (
                 <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-600 text-white shrink-0">
                   <Check size={10} strokeWidth={3} />
@@ -235,59 +402,190 @@ function RateCard({ rate, badges = [], isSelected, onSelect, onDoubleClick }) {
                 </span>
               )}
             </div>
-            <p className="text-[11px] font-medium text-slate-500 truncate mt-0.5">
-              {accountSubtitle}
+
+            {/* Underlying Carrier Name & SCAC/Code */}
+            <p className="text-[11px] font-semibold text-slate-500 truncate mt-0.5">
+              {showDistinctCarrierName ? (
+                <>
+                  Carrier: <strong className="text-slate-700">{rate.carrierFriendlyName}</strong>
+                </>
+              ) : (
+                <>
+                  Provider: <strong className="text-slate-700">{rate.carrierFriendlyName || displayAccountName}</strong>
+                </>
+              )}
+              {rate.carrierCode ? ` • Code: ${String(rate.carrierCode).toUpperCase()}` : ''}
+              {rate.carrierId ? ` • ID: ${rate.carrierId}` : ''}
             </p>
-            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-              <span className="text-[10px] font-semibold text-slate-400">
-                {formatPackageLabel(rate.packageType)}
+
+            {/* Package, Weight, Dimensions & Service Badges */}
+            <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+              <span className="text-[10px] font-semibold text-slate-600 bg-slate-50 border border-slate-200/80 px-1.5 py-0.2 rounded">
+                {isFreight && rate.isEstimatedPallet
+                  ? 'Est. Pallet • 48×40×48 in • 150 lb'
+                  : `${formatPackageLabel(rate.packageType)}${
+                      configuredDimsText ? ` • ${configuredDimsText}` : ''
+                    }${configuredWeightText ? ` • ${configuredWeightText}` : ''}`}
               </span>
-              {rate.isCustomerCarrier && (
-                <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.2 rounded bg-blue-50 text-blue-700 border border-blue-200/80">
-                  Customer Carrier
+
+              {rate.isEstimatedPallet && (
+                <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.2 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                  Min Pallet Est.
                 </span>
               )}
+
               {rate.isEnabledInCobra && (
-                <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 border border-slate-200/80">
+                <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/80">
                   Active Method
+                </span>
+              )}
+
+              {rate.trackable && (
+                <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.2 rounded bg-slate-50 text-slate-500 border border-slate-200/70 inline-flex items-center gap-0.5">
+                  <MapPin size={8} /> Trackable
                 </span>
               )}
             </div>
           </div>
         </div>
 
-        {/* Middle: Delivery Estimate */}
-        <div className="text-right sm:text-center shrink-0 min-w-[110px] hidden sm:block">
-          <p className="text-xs font-bold text-slate-800">{deliveryText}</p>
+        {/* Middle: Delivery Estimate & Transit */}
+        <div className="text-right sm:text-center shrink-0 min-w-[125px] hidden sm:block">
+          <p className="text-xs font-extrabold text-slate-800">{deliveryText}</p>
+          {rate.transitDays !== null &&
+            rate.transitDays !== undefined &&
+            rate.estimatedDeliveryDate && (
+              <p className="text-[10px] font-semibold text-slate-500 mt-0.5">
+                {rate.transitDays}{' '}
+                {Number(rate.transitDays) === 1 ? 'business day' : 'business days'}
+              </p>
+            )}
           {rate.guaranteedService && (
-            <p className="text-[9px] font-bold uppercase tracking-wider text-emerald-600 mt-0.5">
-              Guaranteed
+            <p className="text-[9px] font-black uppercase tracking-wider text-emerald-600 mt-0.5 inline-flex items-center gap-0.5">
+              <ShieldCheck size={10} /> Guaranteed
             </p>
           )}
         </div>
 
-        {/* Right: Price */}
-        <div className="text-right shrink-0 min-w-[78px]">
+        {/* Right: Itemized Price & Details Toggle */}
+        <div className="text-right shrink-0 min-w-[96px] flex flex-col items-end">
           <p className="text-sm font-black text-slate-900 tabular-nums">
-            ${Number(rate.shipmentCost || 0).toFixed(2)}
+            ${totalCost.toFixed(2)}
           </p>
           <p className="text-[10px] font-bold text-slate-500 sm:hidden mt-0.5">
             {deliveryText}
           </p>
-          {hasSurcharges && (
-            <p
-              className="text-[9px] font-medium text-slate-400 mt-0.5"
-              title={`Base: $${rate.shippingAmount.toFixed(2)} | Other: $${(
-                rate.otherAmount +
-                rate.confirmationAmount +
-                rate.insuranceAmount
-              ).toFixed(2)}`}
-            >
-              incl. fees
+          {hasSurcharges ? (
+            <p className="text-[9px] font-semibold text-slate-400 mt-0.5 tabular-nums">
+              Base ${baseCost.toFixed(2)} + ${(totalCost - baseCost).toFixed(2)}
+            </p>
+          ) : (
+            <p className="text-[9px] font-medium text-slate-400 mt-0.5">
+              Base rate
             </p>
           )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpanded((prev) => !prev);
+            }}
+            className="mt-1 inline-flex items-center gap-0.5 text-[10px] font-bold text-slate-500 hover:text-slate-800 transition-colors cursor-pointer"
+          >
+            <span>{expanded ? 'Hide Info' : 'More Info'}</span>
+            {expanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+          </button>
         </div>
       </div>
+
+      {/* Expandable Full Service & Fee Breakdown Drawer */}
+      {expanded && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="px-4 py-3 bg-slate-50/95 border-t border-slate-200/70 text-[11px] text-slate-600 space-y-2.5"
+        >
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="bg-white border border-slate-200/70 rounded-lg p-2">
+              <span className="text-[9px] font-black uppercase tracking-wider text-slate-400 block">
+                Base Shipping
+              </span>
+              <span className="font-extrabold text-slate-800 tabular-nums">
+                ${baseCost.toFixed(2)}
+              </span>
+            </div>
+            <div className="bg-white border border-slate-200/70 rounded-lg p-2">
+              <span className="text-[9px] font-black uppercase tracking-wider text-slate-400 block">
+                Confirmation
+              </span>
+              <span className="font-extrabold text-slate-800 tabular-nums">
+                ${confirmationCost.toFixed(2)}
+              </span>
+            </div>
+            <div className="bg-white border border-slate-200/70 rounded-lg p-2">
+              <span className="text-[9px] font-black uppercase tracking-wider text-slate-400 block">
+                Insurance
+              </span>
+              <span className="font-extrabold text-slate-800 tabular-nums">
+                ${insuranceCost.toFixed(2)}
+              </span>
+            </div>
+            <div className="bg-white border border-slate-200/70 rounded-lg p-2">
+              <span className="text-[9px] font-black uppercase tracking-wider text-slate-400 block">
+                Fuel / Accessorials
+              </span>
+              <span className="font-extrabold text-slate-800 tabular-nums">
+                ${otherCost.toFixed(2)}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 pt-1 text-[10px] text-slate-600">
+            <div>
+              <strong>Account Name:</strong> {displayAccountName}
+            </div>
+            <div>
+              <strong>Account Nickname:</strong> {accountNickname || 'None'}
+            </div>
+            <div>
+              <strong>Account Number:</strong>{' '}
+              <code className="font-mono text-slate-800">{rate.accountNumber || 'Primary'}</code>
+            </div>
+            <div>
+              <strong>Carrier / Provider:</strong> {rate.carrierFriendlyName || 'N/A'} (
+              <code className="font-mono text-slate-800">{rate.carrierCode || 'N/A'}</code>)
+            </div>
+            <div>
+              <strong>ShipStation ID:</strong>{' '}
+              <code className="font-mono text-slate-800">{rate.carrierId || 'N/A'}</code>
+            </div>
+            <div>
+              <strong>Service Code:</strong>{' '}
+              <code className="font-mono text-slate-800">{rate.serviceCode || 'N/A'}</code>
+            </div>
+            <div>
+              <strong>Rate / Quote ID:</strong>{' '}
+              <code className="font-mono text-slate-800">{rate.rateId || 'N/A'}</code>
+            </div>
+            {rate.carrierDeliveryDays && (
+              <div>
+                <strong>Carrier Transit Window:</strong> {rate.carrierDeliveryDays}
+              </div>
+            )}
+            {rate.estimatedDeliveryDate && (
+              <div>
+                <strong>Est. Delivery Date:</strong>{' '}
+                {new Date(rate.estimatedDeliveryDate).toLocaleString('en-US')}
+              </div>
+            )}
+          </div>
+
+          {Array.isArray(rate.warningMessages) && rate.warningMessages.length > 0 && (
+            <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-medium">
+              {rate.warningMessages.join(' • ')}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -307,6 +605,7 @@ export default function RateBrowserModal({
   isResidentialDefault = false,
   confirmationDefault = 'none',
   activeCarriers = [],
+  activeFreightProviders = [],
   currentServiceCode = '',
   currentCarrierShipStationId = '',
 }) {
@@ -315,11 +614,15 @@ export default function RateBrowserModal({
     totalConfiguredCarriers: 0,
     availableCarriersCount: 0,
     configuredCarriers: [],
+    freightProviders: [],
     packageOptions: FALLBACK_PACKAGE_OPTIONS,
     carrierErrors: [],
   });
+  const [allLiveParcelCarriers, setAllLiveParcelCarriers] = useState([]);
+  const [allLiveFreightAccounts, setAllLiveFreightAccounts] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [showErrorsPanel, setShowErrorsPanel] = useState(false);
+  const [showProvidersPanel, setShowProvidersPanel] = useState(false);
 
   // Right-side controls
   const [viewBy, setViewBy] = useState('all'); // 'all' | 'cheapest' | 'fastest' | 'by_carrier'
@@ -329,6 +632,7 @@ export default function RateBrowserModal({
   // Left-side Configure Rates form state
   const [warehouseId, setWarehouseId] = useState('');
   const [country, setCountry] = useState('US');
+  const [city, setCity] = useState('');
   const [postalCode, setPostalCode] = useState('');
   const [isResidential, setIsResidential] = useState(false);
   const [weightLbs, setWeightLbs] = useState(1);
@@ -339,7 +643,7 @@ export default function RateBrowserModal({
   const [dimHeight, setDimHeight] = useState(10);
   const [confirmation, setConfirmation] = useState('none');
   const [carrierFilterId, setCarrierFilterId] = useState('all');
-  const [serviceClass, setServiceClass] = useState('all'); // 'all' | 'customer' | 'enabled' | 'ground' | 'express'
+  const [serviceClass, setServiceClass] = useState('all'); // 'all' | 'customer' | 'enabled' | 'parcel' | 'freight' | 'ground' | 'express'
 
   const targetEndpointId = shipmentId || orderId;
 
@@ -404,6 +708,7 @@ export default function RateBrowserModal({
     [packages],
   );
 
+  // Fetch ALL live ShipStation parcel carriers + ALL freight provider accounts (including WWE LTL) alongside live rates
   const executeRateFetch = useCallback(
     async (formSnapshot) => {
       if (!targetEndpointId) {
@@ -416,7 +721,6 @@ export default function RateBrowserModal({
 
       const configuredPackages = buildConfiguredPackages(formSnapshot);
 
-      // Always fetch across ALL ShipStation carriers so client-side carrier switching is instant
       const payload = {
         shipment: {
           warehouseId: formSnapshot.warehouseId || undefined,
@@ -425,7 +729,7 @@ export default function RateBrowserModal({
             companyName: address.companyName || '',
             line1: address.street || '',
             line2: address.line2 || '',
-            city: address.city || '',
+            city: formSnapshot.city || address.city || '',
             state: address.state || '',
             postalCode: formSnapshot.postalCode || address.zip || '',
             country: formSnapshot.country || 'US',
@@ -436,24 +740,100 @@ export default function RateBrowserModal({
           packageCode: formSnapshot.packageCode || 'package',
           packages: configuredPackages,
           confirmation: formSnapshot.confirmation || 'none',
+          requestFreightQuotes: Boolean(formSnapshot.requestFreightQuotes),
         },
       };
 
       try {
-        const res = await api.post(
-          `/shipstation/shipments/${encodeURIComponent(targetEndpointId)}/get-rates`,
-          payload,
-        );
-        const data = res.data?.data || {};
-        const fetchedRates = Array.isArray(data.rates) ? data.rates : [];
+        const [ratesRes, carriersRes, freightRes] = await Promise.all([
+          api.post(
+            `/shipstation/shipments/${encodeURIComponent(targetEndpointId)}/get-rates`,
+            payload,
+          ),
+          api.get('/shipstation/carriers').catch(() => ({ data: { data: [] } })),
+          api
+            .get('/shipstation/freight/provider-accounts')
+            .catch(() =>
+              api
+                .get('/shipstation/freight-providers')
+                .catch(() => ({ data: { data: { providers: [] } } })),
+            ),
+        ]);
+
+        const data = ratesRes.data?.data || {};
         const fetchedMeta = data.meta || {};
 
-        setRates(fetchedRates);
+        const liveCarriersList = Array.isArray(carriersRes?.data?.data)
+          ? carriersRes.data.data
+          : [];
+        const liveFreightList = Array.isArray(freightRes?.data?.data?.providers)
+          ? freightRes.data.data.providers
+          : [];
+
+        // Build lookup map of account nicknames by normalized carrier/account ID
+        const nicknameBySsId = new Map();
+        const recordNick = (rawId, nick) => {
+          const key = normalizeSsId(rawId);
+          const cleanNick = String(nick || '').trim();
+          if (key && cleanNick && !nicknameBySsId.has(key)) {
+            nicknameBySsId.set(key, cleanNick);
+          }
+        };
+
+        (Array.isArray(fetchedMeta.configuredCarriers)
+          ? fetchedMeta.configuredCarriers
+          : []
+        ).forEach((c) => recordNick(c?.shipStationId, c?.nickname || c?.accountNickname));
+
+        (Array.isArray(fetchedMeta.freightProviders)
+          ? fetchedMeta.freightProviders
+          : []
+        ).forEach((fp) =>
+          recordNick(
+            fp?.freight_provider_account_id || fp?.shipStationId || fp?.id,
+            fp?.nickname || fp?.accountNickname,
+          ),
+        );
+
+        liveCarriersList.forEach((sc) =>
+          recordNick(sc?.id || sc?.carrier_id, sc?.nickname || sc?.name),
+        );
+
+        liveFreightList.forEach((fp) =>
+          recordNick(
+            fp?.freight_provider_account_id || fp?.id,
+            fp?.nickname,
+          ),
+        );
+
+        const enrichedRates = (Array.isArray(data.rates) ? data.rates : []).map(
+          (r) => {
+            const nick =
+              String(
+                r?.accountNickname ||
+                  r?.nickname ||
+                  nicknameBySsId.get(normalizeSsId(r?.carrierId)) ||
+                  '',
+              ).trim();
+            return {
+              ...r,
+              accountNickname: nick,
+            };
+          },
+        );
+
+        setAllLiveParcelCarriers(liveCarriersList);
+        setAllLiveFreightAccounts(liveFreightList);
+
+        setRates(enrichedRates);
         setMeta({
           totalConfiguredCarriers: Number(fetchedMeta.totalConfiguredCarriers || 0),
           availableCarriersCount: Number(fetchedMeta.availableCarriersCount || 0),
           configuredCarriers: Array.isArray(fetchedMeta.configuredCarriers)
             ? fetchedMeta.configuredCarriers
+            : [],
+          freightProviders: Array.isArray(fetchedMeta.freightProviders)
+            ? fetchedMeta.freightProviders
             : [],
           packageOptions:
             Array.isArray(fetchedMeta.packageOptions) &&
@@ -467,12 +847,12 @@ export default function RateBrowserModal({
 
         // Pre-select currently active order rate if found
         if (currentServiceCode) {
-          const matchedCurrent = fetchedRates.find(
+          const matchedCurrent = enrichedRates.find(
             (r) =>
               r.serviceCode === currentServiceCode &&
               (!currentCarrierShipStationId ||
-                String(r.carrierId).replace(/^se-/i, '') ===
-                  String(currentCarrierShipStationId).replace(/^se-/i, '')),
+                normalizeSsId(r.carrierId) ===
+                  normalizeSsId(currentCarrierShipStationId)),
           );
           if (matchedCurrent) setSelectedRate(matchedCurrent);
         }
@@ -515,6 +895,7 @@ export default function RateBrowserModal({
       warehouseId:
         selectedShipFromId || warehouses?.[0]?.warehouse_id || '',
       country: normalizeCountryCode(address.country),
+      city: address.city || '',
       postalCode: address.zip || '',
       isResidential: Boolean(isResidentialDefault),
       weightLbs: Math.floor(effectiveOz / 16),
@@ -524,10 +905,12 @@ export default function RateBrowserModal({
       dimWidth: Number(primaryPkg.width) || 10,
       dimHeight: Number(primaryPkg.height) || 10,
       confirmation: confirmationDefault || 'none',
+      requestFreightQuotes: false,
     };
 
     setWarehouseId(initialForm.warehouseId);
     setCountry(initialForm.country);
+    setCity(initialForm.city);
     setPostalCode(initialForm.postalCode);
     setIsResidential(initialForm.isResidential);
     setWeightLbs(initialForm.weightLbs);
@@ -542,9 +925,17 @@ export default function RateBrowserModal({
     setViewBy('all');
     setSearchQuery('');
     setSelectedRate(null);
+    setShowProvidersPanel(false);
 
     executeRateFetch(initialForm);
   }, [isOpen]);
+
+  // Keep Ship From synced if parent finishes resolving selectedShipFromId right after opening
+  useEffect(() => {
+    if (isOpen && selectedShipFromId && !warehouseId) {
+      setWarehouseId(selectedShipFromId);
+    }
+  }, [isOpen, selectedShipFromId, warehouseId]);
 
   // Lock body scroll & handle Escape key
   useEffect(() => {
@@ -560,11 +951,199 @@ export default function RateBrowserModal({
     };
   }, [isOpen, isLoading, onClose]);
 
+  // Merge ALL parcel carriers + ALL freight provider accounts (including WWE LTL)
+  const { unifiedParcelCarriers, unifiedFreightProviders, allCarrierDropdownOptions } =
+    useMemo(() => {
+      const parcelMap = new Map();
+      const freightMap = new Map();
+
+      const customerParcelBySsId = new Map();
+      (Array.isArray(activeCarriers) ? activeCarriers : []).forEach((c) => {
+        const key = normalizeSsId(c?.shipStationId);
+        if (key && !customerParcelBySsId.has(key)) {
+          customerParcelBySsId.set(key, c);
+        }
+      });
+
+      const customerFreightBySsId = new Map();
+      (Array.isArray(activeFreightProviders) ? activeFreightProviders : []).forEach(
+        (fp) => {
+          const key = normalizeSsId(fp?.shipStationAccountId);
+          if (key && !customerFreightBySsId.has(key)) {
+            customerFreightBySsId.set(key, fp);
+          }
+        },
+      );
+
+      // 1. Ingest from backend meta.configuredCarriers
+      (meta.configuredCarriers || []).forEach((c) => {
+        const rawId = String(c?.shipStationId || '').trim();
+        const key = normalizeSsId(rawId);
+        if (!key) return;
+        const isFreight = Boolean(
+          c?.isFreight || isFreightCodeOrName(c?.carrierType, c?.accountName),
+        );
+        const targetMap = isFreight ? freightMap : parcelMap;
+        targetMap.set(key, {
+          shipStationId: rawId,
+          cobraCarrierId: c?.cobraCarrierId || '',
+          carrierType: c?.carrierType || '',
+          accountName: c?.accountName || c?.carrierType || rawId,
+          accountNickname: String(c?.nickname || c?.accountNickname || '').trim(),
+          accountNumber: c?.accountNumber || '',
+          isCustomerCarrier: Boolean(c?.isCustomerCarrier),
+          isFreight,
+          servicesCount: Array.isArray(c?.services)
+            ? c.services.length
+            : Array.isArray(c?.enabledServiceCodes)
+              ? c.enabledServiceCodes.length
+              : 0,
+        });
+      });
+
+      // 2. Merge all live ShipStation parcel carriers (/shipstation/carriers)
+      allLiveParcelCarriers.forEach((sc) => {
+        const rawId = String(sc?.id || sc?.carrier_id || '').trim();
+        const key = normalizeSsId(rawId);
+        if (!key) return;
+        const code = sc?.code || sc?.carrier_code || '';
+        const name = sc?.name || sc?.friendly_name || code || rawId;
+        const nick = String(sc?.nickname || '').trim();
+        const isFreight = isFreightCodeOrName(code, name);
+        const targetMap = isFreight ? freightMap : parcelMap;
+        const custDoc = isFreight
+          ? customerFreightBySsId.get(key)
+          : customerParcelBySsId.get(key);
+        const existing = targetMap.get(key);
+
+        targetMap.set(key, {
+          shipStationId: existing?.shipStationId || rawId,
+          cobraCarrierId: existing?.cobraCarrierId || (custDoc ? String(custDoc._id) : ''),
+          carrierType: existing?.carrierType || code,
+          accountName: custDoc?.accountName || existing?.accountName || name,
+          accountNickname: existing?.accountNickname || nick,
+          accountNumber:
+            existing?.accountNumber ||
+            sc?.accountNumber ||
+            sc?.account_number ||
+            (isFreight ? rawId : ''),
+          isCustomerCarrier: Boolean(existing?.isCustomerCarrier || custDoc),
+          isFreight,
+          servicesCount: Array.isArray(sc?.services)
+            ? sc.services.length
+            : existing?.servicesCount || 0,
+        });
+      });
+
+      // 3. Merge division parcel carriers if any weren't returned by ShipStation
+      customerParcelBySsId.forEach((custDoc, key) => {
+        if (parcelMap.has(key) || freightMap.has(key)) return;
+        const isFreight = isFreightCodeOrName(custDoc.carrierType, custDoc.accountName);
+        const targetMap = isFreight ? freightMap : parcelMap;
+        targetMap.set(key, {
+          shipStationId: custDoc.shipStationId,
+          cobraCarrierId: String(custDoc._id),
+          carrierType: custDoc.carrierType || '',
+          accountName: custDoc.accountName || custDoc.carrierType,
+          accountNickname: String(custDoc.nickname || '').trim(),
+          accountNumber: custDoc.accountNumber || '',
+          isCustomerCarrier: true,
+          isFreight,
+          servicesCount: (custDoc.enabledServices || []).length,
+        });
+      });
+
+      // 4. Merge all live ShipStation freight accounts (/shipstation/freight/provider-accounts)
+      [...(meta.freightProviders || []), ...allLiveFreightAccounts].forEach(
+        (fp) => {
+          const rawId = String(
+            fp?.freight_provider_account_id ||
+              fp?.shipStationId ||
+              fp?.id ||
+              '',
+          ).trim();
+          const key = normalizeSsId(rawId);
+          if (!key) return;
+          const custFp = customerFreightBySsId.get(key);
+          const code =
+            fp?.freight_provider_code || fp?.carrierType || custFp?.providerCode || '';
+          const friendly = formatFreightProviderLabel(code);
+          const nick = String(fp?.nickname || '').trim();
+          const existing = freightMap.get(key);
+          freightMap.set(key, {
+            shipStationId: existing?.shipStationId || rawId,
+            cobraCarrierId: existing?.cobraCarrierId || (custFp ? String(custFp._id) : ''),
+            carrierType: code,
+            accountName:
+              custFp?.accountName ||
+              existing?.accountName ||
+              nick ||
+              fp?.accountName ||
+              friendly,
+            accountNickname: existing?.accountNickname || nick,
+            providerLabel: friendly,
+            accountNumber: rawId,
+            isCustomerCarrier: Boolean(existing?.isCustomerCarrier || custFp),
+            isFreight: true,
+            servicesCount: 0,
+          });
+        },
+      );
+
+      // 5. Merge division-configured freight providers (including WWE LTL)
+      customerFreightBySsId.forEach((custFp, key) => {
+        if (freightMap.has(key)) return;
+        const friendly = formatFreightProviderLabel(custFp.providerCode);
+        freightMap.set(key, {
+          shipStationId: custFp.shipStationAccountId,
+          cobraCarrierId: String(custFp._id),
+          carrierType: custFp.providerCode || '',
+          accountName: custFp.accountName || friendly,
+          accountNickname: String(custFp.nickname || '').trim(),
+          providerLabel: friendly,
+          accountNumber: custFp.shipStationAccountId || '',
+          isCustomerCarrier: true,
+          isFreight: true,
+          servicesCount: 0,
+        });
+      });
+
+      const sortByPriority = (a, b) => {
+        if (a.isCustomerCarrier !== b.isCustomerCarrier) {
+          return a.isCustomerCarrier ? -1 : 1;
+        }
+        return String(a.accountName).localeCompare(String(b.accountName));
+      };
+
+      const parcels = Array.from(parcelMap.values()).sort(sortByPriority);
+      const freights = Array.from(freightMap.values()).sort(sortByPriority);
+
+      return {
+        unifiedParcelCarriers: parcels,
+        unifiedFreightProviders: freights,
+        allCarrierDropdownOptions: [...parcels, ...freights],
+      };
+    }, [
+      meta.configuredCarriers,
+      meta.freightProviders,
+      allLiveParcelCarriers,
+      allLiveFreightAccounts,
+      activeCarriers,
+      activeFreightProviders,
+    ]);
+
   const handleBrowseSubmit = (e) => {
     e?.preventDefault();
+    const isFreightFilter =
+      carrierFilterId !== 'all' &&
+      unifiedFreightProviders.some(
+        (fp) => normalizeSsId(fp.shipStationId) === normalizeSsId(carrierFilterId),
+      );
+
     executeRateFetch({
       warehouseId,
       country,
+      city,
       postalCode,
       isResidential,
       weightLbs,
@@ -574,7 +1153,35 @@ export default function RateBrowserModal({
       dimWidth,
       dimHeight,
       confirmation,
+      requestFreightQuotes: serviceClass === 'freight' || isFreightFilter,
     });
+  };
+
+  // One-click preset to quote standard pallet dimensions & 150 lb for WWE LTL
+  const handleQuoteAsPallet = () => {
+    const nextSnapshot = {
+      warehouseId,
+      country,
+      city,
+      postalCode,
+      isResidential,
+      weightLbs: 150,
+      weightOz: 0,
+      packageCode: 'package',
+      dimLength: 48,
+      dimWidth: 40,
+      dimHeight: 48,
+      confirmation,
+      requestFreightQuotes: true,
+    };
+    setWeightLbs(150);
+    setWeightOz(0);
+    setPackageCode('package');
+    setDimLength(48);
+    setDimWidth(40);
+    setDimHeight(48);
+    setServiceClass('freight');
+    executeRateFetch(nextSnapshot);
   };
 
   // All package options (filtered to selected carrier when a carrier filter is active, otherwise ALL packages)
@@ -585,15 +1192,11 @@ export default function RateBrowserModal({
         : FALLBACK_PACKAGE_OPTIONS;
 
     const normFilter =
-      carrierFilterId !== 'all'
-        ? String(carrierFilterId).replace(/^se-/i, '')
-        : '';
+      carrierFilterId !== 'all' ? normalizeSsId(carrierFilterId) : '';
 
     const filtered = rawOptions.filter((opt) => {
       if (!normFilter || opt.isGeneric || !opt.carrierIds?.length) return true;
-      return opt.carrierIds.some(
-        (cid) => String(cid).replace(/^se-/i, '') === normFilter,
-      );
+      return opt.carrierIds.some((cid) => normalizeSsId(cid) === normFilter);
     });
 
     const groups = new Map();
@@ -614,7 +1217,6 @@ export default function RateBrowserModal({
     const matchedPkg = (meta.packageOptions || []).find(
       (opt) => opt.value === nextCode,
     );
-    // Auto-fill preset box dimensions if ShipStation provides them for this carrier package
     if (
       matchedPkg?.dimensions &&
       Number(matchedPkg.dimensions.length) > 0 &&
@@ -632,16 +1234,25 @@ export default function RateBrowserModal({
     const q = searchQuery.trim().toLowerCase();
 
     return rates.filter((rate) => {
+      const isFreight = Boolean(
+        rate.isFreight ||
+          rate.mode === 'freight' ||
+          isFreightCodeOrName(rate.carrierCode, `${rate.carrierFriendlyName} ${rate.accountName}`),
+      );
+
       if (carrierFilterId !== 'all') {
-        const normFilter = String(carrierFilterId).replace(/^se-/i, '');
-        const normRate = String(rate.carrierId || '').replace(/^se-/i, '');
+        const normFilter = normalizeSsId(carrierFilterId);
+        const normRate = normalizeSsId(rate.carrierId);
         if (normFilter !== normRate) return false;
       }
 
       if (serviceClass === 'customer' && !rate.isCustomerCarrier) return false;
       if (serviceClass === 'enabled' && !rate.isEnabledInCobra) return false;
+      if (serviceClass === 'parcel' && isFreight) return false;
+      if (serviceClass === 'freight' && !isFreight) return false;
       if (serviceClass === 'express' && !isExpressService(rate)) return false;
-      if (serviceClass === 'ground' && isExpressService(rate)) return false;
+      if (serviceClass === 'ground' && (isFreight || isExpressService(rate)))
+        return false;
 
       if (q) {
         const blob = [
@@ -649,8 +1260,12 @@ export default function RateBrowserModal({
           rate.serviceCode,
           rate.carrierFriendlyName,
           rate.accountName,
+          rate.accountNickname,
           rate.accountNumber,
+          rate.carrierId,
+          rate.carrierCode,
           rate.packageType,
+          isFreight ? 'freight ltl wwe wwex speedship' : 'parcel',
         ]
           .filter(Boolean)
           .join(' ')
@@ -661,6 +1276,17 @@ export default function RateBrowserModal({
       return true;
     });
   }, [rates, searchQuery, serviceClass, carrierFilterId]);
+
+  const freightRatesCount = useMemo(
+    () =>
+      rates.filter(
+        (r) =>
+          r.isFreight ||
+          r.mode === 'freight' ||
+          isFreightCodeOrName(r.carrierCode, `${r.carrierFriendlyName} ${r.accountName}`),
+      ).length,
+    [rates],
+  );
 
   // Compute Best Value, Cheapest, and Fastest highlights
   const { pinnedHighlights, regularRates, groupedByCarrier } = useMemo(() => {
@@ -762,9 +1388,16 @@ export default function RateBrowserModal({
         groupMap.set(gKey, {
           id: gKey,
           name: r.accountName || r.carrierFriendlyName,
+          nickname: r.accountNickname || '',
+          friendlyName: r.carrierFriendlyName,
           accountNumber: r.accountNumber,
           carrierCode: r.carrierCode,
           isCustomerCarrier: r.isCustomerCarrier,
+          isFreight: Boolean(
+            r.isFreight ||
+              r.mode === 'freight' ||
+              isFreightCodeOrName(r.carrierCode, `${r.carrierFriendlyName} ${r.accountName}`),
+          ),
           rates: [],
         });
       }
@@ -803,6 +1436,7 @@ export default function RateBrowserModal({
       warehouseId,
       isResidential,
       confirmation,
+      city,
       postalCode,
       country,
       weightInOunces: configuredPackages.reduce(
@@ -819,19 +1453,14 @@ export default function RateBrowserModal({
     });
   };
 
-  const carrierDropdownOptions = useMemo(() => {
-    if (meta.configuredCarriers?.length > 0) return meta.configuredCarriers;
-    return activeCarriers
-      .filter((c) => c.shipStationId)
-      .map((c) => ({
-        cobraCarrierId: String(c._id),
-        shipStationId: c.shipStationId,
-        carrierType: c.carrierType,
-        accountName: c.accountName || c.carrierType,
-        accountNumber: c.accountNumber || '',
-        isCustomerCarrier: true,
-      }));
-  }, [meta.configuredCarriers, activeCarriers]);
+  const configuredDimsText =
+    Number(dimLength) > 0 && Number(dimWidth) > 0 && Number(dimHeight) > 0
+      ? `${dimLength}×${dimWidth}×${dimHeight} in`
+      : '';
+  const configuredWeightText = `${Number(weightLbs) || 0} lb ${Number(weightOz) || 0} oz`;
+
+  const totalAccountsCount =
+    unifiedParcelCarriers.length + unifiedFreightProviders.length;
 
   const inputClass =
     'w-full bg-white border border-slate-300/90 rounded-lg px-2.5 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/15 transition-all';
@@ -857,11 +1486,11 @@ export default function RateBrowserModal({
             animate={{ scale: 1, opacity: 1, y: 0 }}
             exit={{ scale: 0.97, opacity: 0, y: 8 }}
             transition={{ duration: 0.2 }}
-            className="relative w-full max-w-5xl h-[88vh] max-h-[820px] bg-white rounded-2xl shadow-2xl border border-slate-200/80 flex flex-col overflow-hidden"
+            className="relative w-full max-w-5xl h-[88vh] max-h-[840px] bg-white rounded-2xl shadow-2xl border border-slate-200/80 flex flex-col overflow-hidden"
           >
             {/* Top Modal Title Bar */}
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-white shrink-0">
-              <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-white shrink-0 gap-3">
+              <div className="flex items-center gap-3 min-w-0 flex-wrap">
                 <h2 className="text-lg font-extrabold text-slate-900 tracking-tight">
                   Rate Browser
                 </h2>
@@ -870,17 +1499,132 @@ export default function RateBrowserModal({
                     {orderNumber}
                   </span>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setShowProvidersPanel((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200/80 text-slate-700 text-[10px] font-black uppercase tracking-wider transition-colors cursor-pointer"
+                  title="View all connected parcel carriers and freight providers"
+                >
+                  <Truck size={12} className="text-slate-500" />
+                  <span>
+                    {unifiedParcelCarriers.length} Parcel ·{' '}
+                    {unifiedFreightProviders.length} Freight
+                  </span>
+                  {showProvidersPanel ? (
+                    <ChevronUp size={12} />
+                  ) : (
+                    <ChevronDown size={12} />
+                  )}
+                </button>
               </div>
               <button
                 type="button"
                 onClick={onClose}
                 disabled={isLoading}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors disabled:opacity-40"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors disabled:opacity-40 cursor-pointer"
                 title="Close (Esc)"
               >
                 <X size={18} />
               </button>
             </div>
+
+            {/* Expandable Connected Carriers & Freight Providers Directory */}
+            {showProvidersPanel && (
+              <div className="px-6 py-3.5 bg-slate-50 border-b border-slate-200 max-h-52 overflow-y-auto custom-scrollbar shrink-0">
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-[10px] font-black uppercase tracking-widest text-slate-500">
+                    All Connected ShipStation Parcel Carriers &amp; Freight Providers ({totalAccountsCount})
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowProvidersPanel(false)}
+                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {allCarrierDropdownOptions.map((acct) => {
+                    const isSelectedFilter =
+                      carrierFilterId !== 'all' &&
+                      normalizeSsId(carrierFilterId) ===
+                        normalizeSsId(acct.shipStationId);
+                    const liveRatesCount = rates.filter(
+                      (r) =>
+                        normalizeSsId(r.carrierId) ===
+                        normalizeSsId(acct.shipStationId),
+                    ).length;
+
+                    return (
+                      <button
+                        key={`${acct.isFreight ? 'fr' : 'pc'}-${acct.shipStationId}`}
+                        type="button"
+                        onClick={() => {
+                          setCarrierFilterId(
+                            isSelectedFilter ? 'all' : acct.shipStationId,
+                          );
+                          setShowProvidersPanel(false);
+                        }}
+                        className={`text-left p-2.5 rounded-xl border text-xs transition-all flex items-center justify-between gap-2 cursor-pointer ${
+                          isSelectedFilter
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white hover:border-slate-300 border-slate-200 text-slate-800'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-extrabold truncate">
+                              {acct.isCustomerCarrier ? '★ ' : ''}
+                              {acct.accountName}
+                            </span>
+                            <span
+                              className={`text-[8px] font-black uppercase px-1.5 py-0.2 rounded shrink-0 ${
+                                acct.isFreight
+                                  ? 'bg-sky-100 text-sky-800'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {acct.isFreight ? 'Freight' : 'Parcel'}
+                            </span>
+                          </div>
+                          {acct.accountNickname && (
+                            <p
+                              className={`text-[10px] font-semibold truncate mt-0.5 ${
+                                isSelectedFilter ? 'text-amber-300' : 'text-amber-700'
+                              }`}
+                            >
+                              Nickname: {acct.accountNickname}
+                            </p>
+                          )}
+                          <p
+                            className={`text-[10px] font-mono truncate mt-0.5 ${
+                              isSelectedFilter ? 'text-slate-300' : 'text-slate-400'
+                            }`}
+                          >
+                            {acct.carrierType?.toUpperCase()} • {acct.shipStationId}
+                          </p>
+                        </div>
+                        <span
+                          className={`text-[10px] font-black px-2 py-0.5 rounded-md shrink-0 ${
+                            liveRatesCount > 0
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80'
+                              : isSelectedFilter
+                                ? 'bg-white/10 text-slate-300'
+                                : 'bg-slate-100 text-slate-400'
+                          }`}
+                        >
+                          {liveRatesCount > 0
+                            ? `${liveRatesCount} rates`
+                            : acct.isFreight
+                              ? 'LTL'
+                              : '0 rates'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Two-Column Body */}
             <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
@@ -955,19 +1699,32 @@ export default function RateBrowserModal({
 
                     <div>
                       <label className="text-[11px] font-semibold text-slate-500 mb-1 flex items-center justify-between">
-                        <span>Postal Code</span>
-                        {(address.city || address.state) && (
-                          <span className="text-[10px] font-bold text-slate-400 truncate max-w-[140px]">
-                            {[address.city, address.state].filter(Boolean).join(', ')}
+                        <span>City</span>
+                        {address.state && (
+                          <span className="text-[10px] font-bold text-slate-400">
+                            {address.state}
                           </span>
                         )}
                       </label>
                       <input
                         type="text"
                         className={inputClass}
+                        value={city}
+                        onChange={(e) => setCity(e.target.value)}
+                        placeholder="e.g. Toronto"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-500 mb-1 block">
+                        Postal Code
+                      </label>
+                      <input
+                        type="text"
+                        className={inputClass}
                         value={postalCode}
                         onChange={(e) => setPostalCode(e.target.value)}
-                        placeholder="e.g. 13622"
+                        placeholder="e.g. M9B 4T1"
                       />
                     </div>
 
@@ -986,9 +1743,22 @@ export default function RateBrowserModal({
 
                   {/* Shipment Information */}
                   <div className="pt-2 border-t border-slate-200/70 space-y-2.5">
-                    <p className="text-xs font-extrabold text-slate-800">
-                      Shipment Information
-                    </p>
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-extrabold text-slate-800">
+                        Shipment Information
+                      </p>
+                      {unifiedFreightProviders.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleQuoteAsPallet}
+                          disabled={isLoading}
+                          className="text-[10px] font-black text-sky-700 hover:text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 px-2 py-0.5 rounded transition-colors cursor-pointer disabled:opacity-50"
+                          title="Set 150 lb & 48×40×48 in pallet dimensions for LTL quoting"
+                        >
+                          150 lb Pallet
+                        </button>
+                      )}
+                    </div>
 
                     {/* Weight */}
                     <div>
@@ -1114,10 +1884,13 @@ export default function RateBrowserModal({
                       </div>
                     </div>
 
-                    {/* Carrier Filter (All ShipStation Carriers) */}
+                    {/* Carrier & Freight Filter (All ShipStation Parcel Carriers & Freight Providers) */}
                     <div>
-                      <label className="text-[11px] font-semibold text-slate-500 mb-1 block">
-                        Carrier
+                      <label className="text-[11px] font-semibold text-slate-500 mb-1 flex items-center justify-between">
+                        <span>Carrier / Freight</span>
+                        <span className="text-[10px] font-bold text-slate-400">
+                          {totalAccountsCount} total
+                        </span>
                       </label>
                       <div className="relative">
                         <select
@@ -1126,15 +1899,39 @@ export default function RateBrowserModal({
                           onChange={(e) => setCarrierFilterId(e.target.value)}
                         >
                           <option value="all">
-                            All Carriers ({carrierDropdownOptions.length})
+                            All Carriers &amp; Freight ({totalAccountsCount})
                           </option>
-                          {carrierDropdownOptions.map((c) => (
-                            <option key={c.shipStationId} value={c.shipStationId}>
-                              {c.isCustomerCarrier ? '★ ' : ''}
-                              {c.accountName || c.carrierType}
-                              {c.accountNumber ? ` (${c.accountNumber})` : ''}
-                            </option>
-                          ))}
+                          {unifiedParcelCarriers.length > 0 && (
+                            <optgroup
+                              label={`Parcel Carriers (${unifiedParcelCarriers.length})`}
+                            >
+                              {unifiedParcelCarriers.map((c) => (
+                                <option key={c.shipStationId} value={c.shipStationId}>
+                                  {c.isCustomerCarrier ? '★ ' : ''}
+                                  {c.accountName}
+                                  {c.accountNickname ? ` [${c.accountNickname}]` : ''}
+                                  {c.accountNumber ? ` (${c.accountNumber})` : ''}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {unifiedFreightProviders.length > 0 && (
+                            <optgroup
+                              label={`Freight / LTL Providers (${unifiedFreightProviders.length})`}
+                            >
+                              {unifiedFreightProviders.map((fp) => (
+                                <option
+                                  key={fp.shipStationId}
+                                  value={fp.shipStationId}
+                                >
+                                  {fp.isCustomerCarrier ? '★ ' : ''}
+                                  {fp.accountName}
+                                  {fp.accountNickname ? ` [${fp.accountNickname}]` : ''}{' '}
+                                  ({fp.shipStationId})
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
                         </select>
                         <ChevronDown
                           size={14}
@@ -1157,6 +1954,10 @@ export default function RateBrowserModal({
                           <option value="all">Show All Services</option>
                           <option value="customer">Customer Carriers Only</option>
                           <option value="enabled">COBRA Active Services Only</option>
+                          <option value="parcel">Parcel Only</option>
+                          <option value="freight">
+                            Freight / LTL Only ({freightRatesCount})
+                          </option>
                           <option value="ground">Ground / Economy</option>
                           <option value="express">Express / Air / Priority</option>
                         </select>
@@ -1181,7 +1982,9 @@ export default function RateBrowserModal({
                         <Loader2 size={14} className="animate-spin" /> Calculating...
                       </>
                     ) : (
-                      'Browse Rates'
+                      <>
+                        <RefreshCw size={13} /> Browse Rates
+                      </>
                     )}
                   </button>
                 </div>
@@ -1212,7 +2015,8 @@ export default function RateBrowserModal({
                     >
                       <span>
                         {meta.availableCarriersCount} out of{' '}
-                        {meta.totalConfiguredCarriers} carriers available
+                        {Math.max(meta.totalConfiguredCarriers, totalAccountsCount)}{' '}
+                        accounts available
                       </span>
                       {meta.carrierErrors?.length > 0 && (
                         <AlertCircle size={13} className="text-amber-500 shrink-0" />
@@ -1230,7 +2034,7 @@ export default function RateBrowserModal({
                         type="text"
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Filter service..."
+                        placeholder="Filter service / account..."
                         className="w-full pl-8 pr-6 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 outline-none focus:bg-white focus:border-emerald-600 transition-all"
                       />
                       {searchQuery && (
@@ -1273,7 +2077,7 @@ export default function RateBrowserModal({
                   <div className="mx-5 mt-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1 shrink-0 max-h-32 overflow-y-auto custom-scrollbar">
                     <div className="flex items-center justify-between">
                       <span className="font-extrabold uppercase tracking-wider text-[10px] text-amber-700">
-                        Unavailable Carrier Notices
+                        Unavailable Carrier / Freight Notices
                       </span>
                       <button
                         type="button"
@@ -1299,16 +2103,17 @@ export default function RateBrowserModal({
                       {Array.from({ length: 6 }).map((_, i) => (
                         <div
                           key={i}
-                          className="h-[72px] rounded-xl border border-slate-100 bg-slate-50/80 animate-pulse px-4 flex items-center justify-between"
+                          className="h-[96px] rounded-xl border border-slate-100 bg-slate-50/80 animate-pulse px-4 flex items-center justify-between"
                         >
                           <div className="flex items-center gap-3">
                             <div className="w-10 h-10 rounded-lg bg-slate-200/80" />
                             <div className="space-y-1.5">
-                              <div className="h-3.5 w-36 bg-slate-200/80 rounded" />
-                              <div className="h-2.5 w-48 bg-slate-200/60 rounded" />
+                              <div className="h-3.5 w-44 bg-slate-200/80 rounded" />
+                              <div className="h-2.5 w-60 bg-slate-200/60 rounded" />
+                              <div className="h-2.5 w-36 bg-slate-200/50 rounded" />
                             </div>
                           </div>
-                          <div className="h-4 w-16 bg-slate-200/80 rounded" />
+                          <div className="h-5 w-16 bg-slate-200/80 rounded" />
                         </div>
                       ))}
                     </div>
@@ -1321,21 +2126,46 @@ export default function RateBrowserModal({
                         No Matching Rates Found
                       </p>
                       <p className="text-xs text-slate-500 max-w-sm mt-1">
-                        {meta.totalConfiguredCarriers === 0
-                          ? 'No connected ShipStation carriers were found.'
-                          : 'Verify the postal code, weight, dimensions, or adjust your filters and click Browse Rates.'}
+                        {totalAccountsCount === 0
+                          ? 'No connected ShipStation carriers or freight providers were found.'
+                          : 'Verify the city, postal code, weight, dimensions, or adjust your filters and click Browse Rates.'}
                       </p>
+                      {unifiedFreightProviders.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleQuoteAsPallet}
+                          className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold shadow-xs transition-colors cursor-pointer"
+                        >
+                          <PackageOpen size={14} /> Quote WWE LTL / Freight as 150 lb Pallet
+                        </button>
+                      )}
                     </div>
                   ) : viewBy === 'by_carrier' ? (
                     <div className="space-y-5">
                       {groupedByCarrier.map((group) => (
                         <div key={group.id} className="space-y-2">
-                          <div className="flex items-center justify-between px-1">
-                            <p className="text-[11px] font-black uppercase tracking-wider text-slate-500">
-                              {group.isCustomerCarrier ? '★ ' : ''}
-                              {group.name}
-                              {group.accountNumber ? ` • ${group.accountNumber}` : ''}
-                            </p>
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <p className="text-[11px] font-black uppercase tracking-wider text-slate-600 truncate">
+                                {group.isCustomerCarrier ? '★ ' : ''}
+                                {group.name}
+                              </p>
+                              {group.nickname && (
+                                <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded bg-amber-50 border border-amber-200/80 text-amber-800 truncate">
+                                  {group.nickname}
+                                </span>
+                              )}
+                              {group.accountNumber && (
+                                <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-slate-100 text-slate-500">
+                                  {group.accountNumber}
+                                </span>
+                              )}
+                              {group.isFreight && (
+                                <span className="text-[9px] font-black uppercase px-1.5 py-0.2 rounded bg-sky-50 text-sky-700 border border-sky-200">
+                                  LTL Freight
+                                </span>
+                              )}
+                            </div>
                             <span className="text-[10px] font-bold text-slate-400">
                               {group.rates.length}{' '}
                               {group.rates.length === 1 ? 'service' : 'services'}
@@ -1348,6 +2178,8 @@ export default function RateBrowserModal({
                               isSelected={selectedRate?.rateId === rate.rateId}
                               onSelect={setSelectedRate}
                               onDoubleClick={handleConfirmApply}
+                              configuredDimsText={configuredDimsText}
+                              configuredWeightText={configuredWeightText}
                             />
                           ))}
                         </div>
@@ -1364,6 +2196,8 @@ export default function RateBrowserModal({
                           isSelected={selectedRate?.rateId === rate.rateId}
                           onSelect={setSelectedRate}
                           onDoubleClick={handleConfirmApply}
+                          configuredDimsText={configuredDimsText}
+                          configuredWeightText={configuredWeightText}
                         />
                       ))}
 
@@ -1384,6 +2218,8 @@ export default function RateBrowserModal({
                           isSelected={selectedRate?.rateId === rate.rateId}
                           onSelect={setSelectedRate}
                           onDoubleClick={handleConfirmApply}
+                          configuredDimsText={configuredDimsText}
+                          configuredWeightText={configuredWeightText}
                         />
                       ))}
                     </>
@@ -1392,13 +2228,34 @@ export default function RateBrowserModal({
 
                 {/* Right Sticky Footer */}
                 <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-3 shrink-0">
-                  <div className="min-w-0 text-xs">
+                  <div className="min-w-0 text-xs flex-1">
                     {selectedRate ? (
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+                        <span className="font-bold text-slate-600 truncate">
+                          {selectedRate.accountName || selectedRate.carrierFriendlyName}
+                        </span>
+                        {selectedRate.accountNickname && (
+                          <>
+                            <span className="text-slate-300">•</span>
+                            <span className="font-semibold text-amber-800 truncate">
+                              {selectedRate.accountNickname}
+                            </span>
+                          </>
+                        )}
+                        <span className="text-slate-300">•</span>
                         <span className="font-extrabold text-slate-900 truncate">
                           {selectedRate.serviceName}
                         </span>
-                        <span className="text-slate-400">•</span>
+                        {selectedRate.serviceCode && (
+                          <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-white border border-slate-200 text-slate-600">
+                            {selectedRate.serviceCode}
+                          </span>
+                        )}
+                        <span className="text-slate-300">•</span>
+                        <span className="font-semibold text-slate-600">
+                          {formatDeliveryEstimate(selectedRate)}
+                        </span>
+                        <span className="text-slate-300">•</span>
                         <span className="font-black text-emerald-700 tabular-nums">
                           ${Number(selectedRate.shipmentCost).toFixed(2)}
                         </span>
@@ -1414,7 +2271,7 @@ export default function RateBrowserModal({
                     type="button"
                     disabled={!selectedRate || isLoading}
                     onClick={() => handleConfirmApply(selectedRate)}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-brand-gold text-xs font-black uppercase tracking-wider shadow-sm transition-all active:scale-[0.99] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-brand-gold text-xs font-black uppercase tracking-wider shadow-sm transition-all active:scale-[0.99] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
                   >
                     <span>Apply Shipping Method</span>
                     <ArrowRight size={14} />

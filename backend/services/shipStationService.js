@@ -26,8 +26,9 @@ const inFlightRequests = new Map(); // key -> Promise
 const MAX_CACHE_ENTRIES = 120;
 
 const TTL = {
-  METADATA: 5 * 60 * 1000, // 5 min (warehouses, carriers, packages, freight, rate shoppers)
+  METADATA: 5 * 60 * 1000, // 5 min (warehouses, carriers, packages, freight accounts, rate shoppers)
   STORE_SHIPMENTS: 30 * 1000, // 30 sec
+  FREIGHT_SHIPMENTS: 30 * 1000, // 30 sec
   RECENT_SHIPMENTS: 15 * 1000, // 15 sec
 };
 
@@ -122,14 +123,136 @@ const getWithRetry = async (url, config = {}, retries = 2) => {
 };
 
 const handleApiError = (error, context) => {
-  const detailedError = error.response?.data?.errors?.[0]?.message;
-  const genericMessage =
-    error.response?.data?.Message || error.response?.data?.ExceptionMessage;
+  const errData = error.response?.data;
+  const detailedError =
+    errData?.errors?.[0]?.message ||
+    errData?.errors?.[0]?.detail ||
+    errData?.detail ||
+    errData?.message;
+  const genericMessage = errData?.Message || errData?.ExceptionMessage;
   const message =
     detailedError || genericMessage || error.message || 'Unknown ShipStation API Error';
 
   console.error(`[ShipStation] ${context} Error:`, message);
   throw new Error(message);
+};
+
+// ==========================================
+// V2 FREIGHT PAYLOAD NORMALIZATION HELPERS
+// ==========================================
+
+const getNextBusinessDateStr = (baseDate = new Date()) => {
+  const d = new Date(baseDate);
+  const day = d.getDay();
+  if (day === 6) d.setDate(d.getDate() + 2); // Sat -> Mon
+  else if (day === 0) d.setDate(d.getDate() + 1); // Sun -> Mon
+  return d.toISOString().split('T')[0];
+};
+
+const toPoundsScalar = (weightVal, fallbackUnit = 'pound') => {
+  if (weightVal && typeof weightVal === 'object') {
+    const num = Number(weightVal.value ?? weightVal.amount ?? 0);
+    const unit = String(weightVal.unit || fallbackUnit).toLowerCase();
+    if (!Number.isFinite(num) || num <= 0) return 1;
+    if (unit.startsWith('ounce') || unit === 'oz') {
+      return Math.max(1, Math.ceil(num / 16));
+    }
+    if (unit.startsWith('kilo') || unit === 'kg') {
+      return Math.max(1, Math.ceil(num * 2.20462));
+    }
+    if (unit.startsWith('gram') || unit === 'g') {
+      return Math.max(1, Math.ceil(num / 453.592));
+    }
+    return Math.max(1, Math.ceil(num));
+  }
+  const num = Number(weightVal);
+  if (!Number.isFinite(num) || num <= 0) return 1;
+  const unit = String(fallbackUnit || 'pound').toLowerCase();
+  if (unit.startsWith('ounce') || unit === 'oz') {
+    return Math.max(1, Math.ceil(num / 16));
+  }
+  return Math.max(1, Math.ceil(num));
+};
+
+// Ensures POST /v2/freight/quotes conforms strictly to ShipStation V2 Freight OpenAPI schema
+const normalizeFreightQuotePayload = (rawPayload = {}) => {
+  const payload = { ...rawPayload };
+
+  // Replace legacy ship_date with required pickup_details
+  const fallbackDate = payload.ship_date || getNextBusinessDateStr();
+  delete payload.ship_date;
+
+  if (!payload.pickup_details || typeof payload.pickup_details !== 'object') {
+    payload.pickup_details = {
+      pickup_date: fallbackDate,
+      ready_time: '09:00',
+      close_time: '16:30',
+    };
+  } else {
+    payload.pickup_details = {
+      pickup_date: payload.pickup_details.pickup_date || fallbackDate,
+      ready_time: payload.pickup_details.ready_time || '09:00',
+      close_time: payload.pickup_details.close_time || '16:30',
+    };
+  }
+
+  // Strip parcel-only address_residential_indicator if accidentally passed
+  ['ship_from', 'ship_to'].forEach((addrKey) => {
+    if (payload[addrKey] && typeof payload[addrKey] === 'object') {
+      const { address_residential_indicator, ...cleanAddr } = payload[addrKey];
+      if (!cleanAddr.location_type && address_residential_indicator) {
+        cleanAddr.location_type =
+          address_residential_indicator === 'yes' ? 'residential' : 'commercial';
+      }
+      payload[addrKey] = cleanAddr;
+    }
+  });
+
+  // Normalize handling_units and commodities to flat numeric V2 schema
+  if (Array.isArray(payload.handling_units)) {
+    payload.handling_units = payload.handling_units.map((unit) => {
+      const dims = unit.dimensions || {};
+      const length = Math.max(1, Math.round(Number(unit.length ?? dims.length) || 48));
+      const width = Math.max(1, Math.round(Number(unit.width ?? dims.width) || 40));
+      const height = Math.max(1, Math.round(Number(unit.height ?? dims.height) || 48));
+      const unitFallbackLbs = toPoundsScalar(unit.weight, unit.weight_unit || 'pound');
+
+      const rawCommodities = Array.isArray(unit.commodities) ? unit.commodities : [];
+      const normalizedCommodities = (
+        rawCommodities.length > 0
+          ? rawCommodities
+          : [{ description: 'Commercial Freight Goods', quantity: 1, weight: unitFallbackLbs }]
+      ).map((c) => {
+        const weightLbs = toPoundsScalar(
+          c.weight !== undefined ? c.weight : unitFallbackLbs,
+          c.weight_unit || 'pound',
+        );
+        return {
+          description: String(c.description || 'Commercial Freight Goods').slice(0, 200),
+          quantity: Math.max(1, parseInt(c.quantity, 10) || 1),
+          weight: weightLbs,
+          weight_unit: 'pound',
+          packaging_type: c.packaging_type || 'carton',
+          freight_class: String(c.freight_class || '70'),
+          ...(c.nmfc_code ? { nmfc_code: String(c.nmfc_code) } : {}),
+          ...(c.hazardous_materials ? { hazardous_materials: c.hazardous_materials } : {}),
+        };
+      });
+
+      return {
+        type: unit.type || unit.packaging_type || 'pallet',
+        quantity: Math.max(1, parseInt(unit.quantity, 10) || 1),
+        length,
+        width,
+        height,
+        dimension_unit: 'inch',
+        stackable: unit.stackable !== undefined ? Boolean(unit.stackable) : true,
+        commodities: normalizedCommodities,
+      };
+    });
+  }
+
+  return payload;
 };
 
 // ==========================================
@@ -225,6 +348,10 @@ export const getRateShoppers = async (params = {}, { force = false } = {}) => {
   }
 };
 
+// ==========================================
+// V2 FREIGHT (LTL) PROVIDER ACCOUNTS, QUOTES, SHIPMENTS & TRACKING
+// ==========================================
+
 export const getFreightProviders = async ({ force = false } = {}) => {
   try {
     return await cachedRequest(
@@ -235,6 +362,174 @@ export const getFreightProviders = async ({ force = false } = {}) => {
     );
   } catch (error) {
     handleApiError(error, 'getFreightProviders');
+  }
+};
+
+export const listFreightProviderAccounts = getFreightProviders;
+
+export const connectFreightProviderAccount = async (payload) => {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Freight provider connection payload is required.');
+  }
+  try {
+    const response = await shipStationAPI.post('/freight/provider_accounts', payload);
+    clearShipStationServiceCache('meta:freight_providers');
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'connectFreightProviderAccount');
+  }
+};
+
+export const updateFreightProviderAccountCredentials = async (
+  freightProviderAccountId,
+  credentialsPayload,
+) => {
+  const accountId = String(freightProviderAccountId || '').trim();
+  if (!accountId) {
+    throw new Error('Freight provider account ID is required.');
+  }
+  try {
+    const response = await shipStationAPI.put(
+      `/freight/provider_accounts/${encodeURIComponent(accountId)}/credentials`,
+      credentialsPayload,
+    );
+    clearShipStationServiceCache('meta:freight_providers');
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'updateFreightProviderAccountCredentials');
+  }
+};
+
+export const disconnectFreightProviderAccount = async (freightProviderAccountId) => {
+  const accountId = String(freightProviderAccountId || '').trim();
+  if (!accountId) {
+    throw new Error('Freight provider account ID is required.');
+  }
+  try {
+    const response = await shipStationAPI.delete(
+      `/freight/provider_accounts/${encodeURIComponent(accountId)}`,
+    );
+    clearShipStationServiceCache('meta:freight_providers');
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'disconnectFreightProviderAccount');
+  }
+};
+
+export const getFreightQuotes = async (quotePayload) => {
+  if (!quotePayload || typeof quotePayload !== 'object') {
+    throw new Error('Freight quote payload is required.');
+  }
+  try {
+    const normalizedPayload = normalizeFreightQuotePayload(quotePayload);
+    const response = await shipStationAPI.post('/freight/quotes', normalizedPayload);
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'getFreightQuotes');
+  }
+};
+
+export const bookFreightShipment = async (shipmentPayload) => {
+  if (!shipmentPayload || typeof shipmentPayload !== 'object') {
+    throw new Error('Freight shipment payload is required.');
+  }
+  try {
+    const response = await shipStationAPI.post('/freight/shipments', shipmentPayload);
+    clearShipStationServiceCache('freight:shipments:');
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'bookFreightShipment');
+  }
+};
+
+export const listFreightShipments = async (params = {}, { force = false } = {}) => {
+  try {
+    return await cachedRequest(
+      `freight:shipments:list:${stableStringify(params)}`,
+      TTL.FREIGHT_SHIPMENTS,
+      async () => (await getWithRetry('/freight/shipments', { params })).data,
+      { force },
+    );
+  } catch (error) {
+    handleApiError(error, 'listFreightShipments');
+  }
+};
+
+export const getFreightShipmentById = async (freightShipmentId) => {
+  const shipmentId = String(freightShipmentId || '').trim();
+  if (!shipmentId) {
+    throw new Error('Freight shipment ID is required.');
+  }
+  try {
+    const response = await getWithRetry(
+      `/freight/shipments/${encodeURIComponent(shipmentId)}`,
+    );
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'getFreightShipmentById');
+  }
+};
+
+export const cancelFreightShipment = async (freightShipmentId) => {
+  const shipmentId = String(freightShipmentId || '').trim();
+  if (!shipmentId) {
+    throw new Error('Freight shipment ID is required.');
+  }
+  try {
+    const response = await shipStationAPI.delete(
+      `/freight/shipments/${encodeURIComponent(shipmentId)}`,
+    );
+    clearShipStationServiceCache('freight:shipments:');
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'cancelFreightShipment');
+  }
+};
+
+export const listFreightShipmentDocuments = async (freightShipmentId, params = {}) => {
+  const shipmentId = String(freightShipmentId || '').trim();
+  if (!shipmentId) {
+    throw new Error('Freight shipment ID is required.');
+  }
+  try {
+    const response = await getWithRetry(
+      `/freight/shipments/${encodeURIComponent(shipmentId)}/documents`,
+      { params },
+    );
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'listFreightShipmentDocuments');
+  }
+};
+
+export const getFreightShipmentTracking = async (freightShipmentId) => {
+  const shipmentId = String(freightShipmentId || '').trim();
+  if (!shipmentId) {
+    throw new Error('Freight shipment ID is required.');
+  }
+  try {
+    const response = await getWithRetry(
+      `/freight/shipments/${encodeURIComponent(shipmentId)}/tracking`,
+    );
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'getFreightShipmentTracking');
+  }
+};
+
+export const getFreightTrackingByNumber = async (params = {}) => {
+  try {
+    const queryParams = { ...params };
+    if (queryParams.scac && !queryParams.carrier_scac) {
+      queryParams.carrier_scac = queryParams.scac;
+      delete queryParams.scac;
+    }
+    const response = await getWithRetry('/freight/tracking', {
+      params: queryParams,
+    });
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'getFreightTrackingByNumber');
   }
 };
 
@@ -442,6 +737,19 @@ export const restoreShipment = async (shipmentId) => {
     return response.data;
   } catch (error) {
     handleApiError(error, 'restoreShipment');
+  }
+};
+
+export const splitShipment = async (shipmentId, splitPayload) => {
+  try {
+    const response = await shipStationAPI.post(
+      `/shipments/${encodeURIComponent(shipmentId)}/split`,
+      splitPayload,
+    );
+    clearShipStationServiceCache('shipments:');
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'splitShipment');
   }
 };
 
@@ -696,18 +1004,3 @@ export const fetchWebhookShipments = async (resourceUrl) => {
 
   return shipments;
 };
-
-
-export const splitShipment = async (shipmentId, splitPayload) => {
-  try {
-    const response = await shipStationAPI.post(
-      `/shipments/${encodeURIComponent(shipmentId)}/split`,
-      splitPayload,
-    );
-    clearShipStationServiceCache('shipments:');
-    return response.data; // { shipment_id, new_shipment_ids: [...] }
-  } catch (error) {
-    handleApiError(error, 'splitShipment');
-  }
-};
-

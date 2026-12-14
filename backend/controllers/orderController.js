@@ -11,8 +11,10 @@ import {
   syncShipmentDivisionTag,
 } from './shipStationController.js';
 import {
+  getOwnerEmail,
   sendPendingOrderEmail,
   sendOrderConfirmationEmail,
+  sendOwnerNewOrderEmail,
 } from '../utils/emailService.js';
 
 const BACKORDER_SKUS = new Set(['TD-1200']);
@@ -402,19 +404,47 @@ export const createOrder = catchAsync(async (req, res, next) => {
 
   await order.save();
 
-  // --- EMAIL TRIGGER LOGIC ---
+  // Populate customer, division, and user before sending notifications so email templates have full context
+  await order.populate([
+    { path: 'customer', select: 'customerName contactEmail' },
+    { path: 'division', select: 'divisionName divisionCode tagName' },
+    { path: 'user', select: 'name firstName lastName email' },
+  ]);
+
+  // --- OWNER NOTIFICATION EMAIL (Always fires on new COBRA order) ---
+  const ownerEmail = getOwnerEmail();
+  const ownerEmailList = ownerEmail
+    ? ownerEmail.split(',').map((e) => e.trim().toLowerCase())
+    : [];
+  const ownerAlreadyCoversOrdersInbox =
+    ownerEmailList.includes('orders@mi-kro.com');
+
+  if (ownerEmail) {
+    try {
+      await sendOwnerNewOrderEmail(order);
+    } catch (ownerEmailError) {
+      console.error(
+        `Failed to send OWNER_EMAIL notification for order ${order.orderNumber}:`,
+        ownerEmailError,
+      );
+    }
+  }
+
+  // --- CUSTOMER / INTERNAL EMAIL TRIGGER LOGIC ---
   const recipientName = orderUser?.name || order.shippingAddress?.recipientName;
   const fallbackEmail = orderUser?.email || order.shippingAddress?.email;
 
   if (fallbackEmail && order.status !== 'Backorder') {
     try {
       if (order.status === 'Pending') {
-        await sendPendingOrderEmail(
-          'orders@mi-kro.com',
-          recipientName,
-          order.orderNumber,
-          order.subtotal,
-        );
+        if (!ownerAlreadyCoversOrdersInbox) {
+          await sendPendingOrderEmail(
+            'orders@mi-kro.com',
+            recipientName,
+            order.orderNumber,
+            order.subtotal,
+          );
+        }
 
         if (orderUser?.email) {
           await sendPendingOrderEmail(
@@ -451,7 +481,9 @@ export const createOrder = catchAsync(async (req, res, next) => {
         }
       } else {
         await sendOrderConfirmationEmail(fallbackEmail, order);
-        await sendOrderConfirmationEmail('orders@mi-kro.com', order);
+        if (!ownerAlreadyCoversOrdersInbox) {
+          await sendOrderConfirmationEmail('orders@mi-kro.com', order);
+        }
       }
     } catch (emailError) {
       console.error(
@@ -490,12 +522,6 @@ export const createOrder = catchAsync(async (req, res, next) => {
       );
     }
   }
-
-  await order.populate([
-    { path: 'customer', select: 'customerName contactEmail' },
-    { path: 'division', select: 'divisionName divisionCode tagName' },
-    { path: 'user', select: 'name firstName lastName email' },
-  ]);
 
   res.status(201).json({ status: 'success', data: { order } });
 });

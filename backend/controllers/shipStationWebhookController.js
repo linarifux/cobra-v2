@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import Order from '../models/Order.js';
 import Customer from '../models/Customer.js';
+import Division from '../models/Division.js';
 import Inventory from '../models/Inventory.js';
 import Carrier from '../models/Carrier.js';
 import ProcessingCharge from '../models/ProcessingCharge.js';
@@ -18,6 +19,10 @@ import {
   getLabelsByShipmentId,
 } from '../services/shipStationService.js';
 import { syncShipmentDivisionTag } from './shipStationController.js';
+import {
+  getOwnerEmail,
+  sendOwnerNewOrderEmail,
+} from '../utils/emailService.js';
 
 const DEFAULT_STORE_ID = '5008728';
 const BACKORDER_SKUS = new Set(['TD-1200']);
@@ -365,7 +370,7 @@ const resolveShippedLabelDetails = async (shipment) => {
   };
 };
 
-// Core import routine for a single ShipStation v2 shipment (tags TD-1200 WooCommerce orders as Backorders)
+// Core import routine for a single ShipStation v2 shipment (tags TD-1200 WooCommerce orders as Backorders & alerts OWNER_EMAIL)
 const importShipStationShipmentToCobra = async (
   shipment,
   options = {},
@@ -508,6 +513,12 @@ const importShipStationShipmentToCobra = async (
       500,
     );
   }
+
+  const division =
+    batchContext?.division ||
+    (await Division.findById(divisionId)
+      .select('divisionName divisionCode tagName')
+      .lean());
 
   const divisionInventory =
     batchContext?.divisionInventory ||
@@ -770,6 +781,45 @@ const importShipStationShipmentToCobra = async (
     if (normLegacy) batchContext.existingByLegacy.set(normLegacy, summaryRef);
   }
 
+  // Notify OWNER_EMAIL for newly imported active orders (skips already-shipped/cancelled historical orders)
+  let ownerNotified = false;
+  const shouldNotifyOwner =
+    options?.notifyOwner !== false &&
+    !isAlreadyShipped &&
+    cobraStatus !== 'Cancelled' &&
+    Boolean(getOwnerEmail());
+
+  if (shouldNotifyOwner) {
+    try {
+      const emailOrderPayload = {
+        ...orderDoc.toObject(),
+        customer: {
+          _id: customer._id,
+          customerName: customer.customerName,
+          contactEmail: customer.contactEmail,
+        },
+        division: division
+          ? {
+              _id: division._id,
+              divisionName: division.divisionName,
+              divisionCode: division.divisionCode,
+              tagName: division.tagName,
+            }
+          : {
+              _id: divisionId,
+              divisionName: 'Unassigned Division',
+            },
+      };
+      await sendOwnerNewOrderEmail(emailOrderPayload);
+      ownerNotified = true;
+    } catch (ownerEmailErr) {
+      console.error(
+        `[WooCommerce Owner Email Error] Order ${orderDoc.orderNumber}:`,
+        ownerEmailErr.message,
+      );
+    }
+  }
+
   // Tag the imported shipment in ShipStation with the division's tagName (skip if already cancelled)
   let appliedDivisionTag = null;
   if (cobraStatus !== 'Cancelled') {
@@ -854,29 +904,39 @@ const importShipStationShipmentToCobra = async (
     legacyNumber,
     cobraStatus,
     isBackorder,
+    ownerNotified,
     appliedDivisionTag,
   };
 };
 
 // Build reusable batch context to make full-store backfill fast and O(1) on duplicate checks
 const buildStoreBatchContext = async ({ customerId, divisionId }) => {
-  const [customer, divisionInventory, divisionCarriers, processingChargeConfig, existingOrders] =
-    await Promise.all([
-      Customer.findById(customerId).lean(),
-      Inventory.find({ customer: customerId, division: divisionId }).lean(),
-      Carrier.find({ division: divisionId, isActive: true })
-        .sort({ orderOfServices: 1, carrierType: 1 })
-        .lean(),
-      ProcessingCharge.findOne({ customer: customerId, isActive: true }).lean(),
-      Order.find({
-        $or: [
-          { orderSource: 'WOOCOMMERCE', customer: customerId },
-          { 'shipstationDetails.orderId': { $exists: true, $nin: [null, ''] } },
-        ],
-      })
-        .select('_id orderNumber legacyNumber orderSource shipstationDetails.orderId')
-        .lean(),
-    ]);
+  const [
+    customer,
+    division,
+    divisionInventory,
+    divisionCarriers,
+    processingChargeConfig,
+    existingOrders,
+  ] = await Promise.all([
+    Customer.findById(customerId).lean(),
+    Division.findById(divisionId)
+      .select('divisionName divisionCode tagName')
+      .lean(),
+    Inventory.find({ customer: customerId, division: divisionId }).lean(),
+    Carrier.find({ division: divisionId, isActive: true })
+      .sort({ orderOfServices: 1, carrierType: 1 })
+      .lean(),
+    ProcessingCharge.findOne({ customer: customerId, isActive: true }).lean(),
+    Order.find({
+      $or: [
+        { orderSource: 'WOOCOMMERCE', customer: customerId },
+        { 'shipstationDetails.orderId': { $exists: true, $nin: [null, ''] } },
+      ],
+    })
+      .select('_id orderNumber legacyNumber orderSource shipstationDetails.orderId')
+      .lean(),
+  ]);
 
   const inventoryBySku = new Map();
   divisionInventory.forEach((inv) => {
@@ -901,6 +961,7 @@ const buildStoreBatchContext = async ({ customerId, divisionId }) => {
 
   return {
     customer,
+    division,
     divisionInventory,
     inventoryBySku,
     divisionCarriers,
@@ -925,6 +986,7 @@ const processWebhookBatch = async (resourceUrl) => {
     try {
       const result = await importShipStationShipmentToCobra(shipment, {
         sourceLabel: 'Order Placed (WooCommerce Webhook)',
+        notifyOwner: true,
       });
       if (result.status === 'created') summary.created.push(result);
       else if (result.status === 'duplicate') summary.duplicates.push(result);
@@ -962,6 +1024,7 @@ export const importAllStoreShipments = catchAsync(async (req, res, next) => {
     tagName = '',
     includeCancelled = false,
     force = false,
+    notifyOwner = true,
   } = req.body || {};
 
   const customerId = cleanEnvValue(process.env.THOMAS_DAMBO_CUSTOMER_ID);
@@ -1012,6 +1075,7 @@ export const importAllStoreShipments = catchAsync(async (req, res, next) => {
         pagesFetched: storeResult?.pagesFetched || 1,
         createdCount: 0,
         backorderCount: 0,
+        ownerNotifiedCount: 0,
         duplicateCount: 0,
         skippedCount: 0,
         errorCount: 0,
@@ -1028,6 +1092,7 @@ export const importAllStoreShipments = catchAsync(async (req, res, next) => {
               divisionId,
               tagName,
               includeCancelled: Boolean(includeCancelled),
+              notifyOwner: notifyOwner !== false,
               sourceLabel: 'Order Imported (WooCommerce Store Sync)',
             },
             batchContext,
@@ -1036,12 +1101,14 @@ export const importAllStoreShipments = catchAsync(async (req, res, next) => {
           if (result.status === 'created') {
             summary.createdCount += 1;
             if (result.isBackorder) summary.backorderCount += 1;
+            if (result.ownerNotified) summary.ownerNotifiedCount += 1;
             summary.created.push({
               orderId: result.orderId,
               orderNumber: result.orderNumber,
               legacyNumber: result.legacyNumber,
               status: result.cobraStatus,
               isBackorder: result.isBackorder,
+              ownerNotified: result.ownerNotified,
             });
           } else if (result.status === 'duplicate') {
             summary.duplicateCount += 1;
@@ -1060,7 +1127,7 @@ export const importAllStoreShipments = catchAsync(async (req, res, next) => {
       }
 
       console.log(
-        `[ShipStation Store Backfill ${storeId}] Scanned ${summary.fetched} shipments: ${summary.createdCount} imported (${summary.backorderCount} backorders), ${summary.duplicateCount} already in COBRA, ${summary.skippedCount} skipped, ${summary.errorCount} errors.`,
+        `[ShipStation Store Backfill ${storeId}] Scanned ${summary.fetched} shipments: ${summary.createdCount} imported (${summary.backorderCount} backorders, ${summary.ownerNotifiedCount} owner alerts sent), ${summary.duplicateCount} already in COBRA, ${summary.skippedCount} skipped, ${summary.errorCount} errors.`,
       );
 
       return summary;
@@ -1143,7 +1210,12 @@ export const handleShipStationNewOrderWebhook = catchAsync(
 export const importSingleShipStationShipment = catchAsync(
   async (req, res, next) => {
     const { shipmentId } = req.params;
-    const { divisionId, tagName, includeCancelled = false } = req.body || {};
+    const {
+      divisionId,
+      tagName,
+      includeCancelled = false,
+      notifyOwner = true,
+    } = req.body || {};
 
     if (!shipmentId) {
       return next(new AppError('Shipment ID is required.', 400));
@@ -1166,6 +1238,7 @@ export const importSingleShipStationShipment = catchAsync(
         divisionId,
         tagName,
         includeCancelled: Boolean(includeCancelled),
+        notifyOwner: notifyOwner !== false,
         sourceLabel: 'Order Placed (WooCommerce Manual Import)',
       });
     } catch (error) {

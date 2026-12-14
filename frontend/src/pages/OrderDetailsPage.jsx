@@ -261,6 +261,9 @@ export default function OrderDetailsPage() {
   // Preserves friendly Rate Browser labels & quoted cost across fetchOrderById / inventoryData re-hydrations
   const selectedRateMetaRef = useRef(null);
 
+  // Tracks whether the operator manually picked a warehouse on this order so auto-resolution doesn't override it
+  const userSelectedWarehouseRef = useRef(false);
+
   const isSyncingInFlightRef = useRef(false);
 
   const ssData = currentOrder?.shipstationDetails || currentOrder?.shipstationOrder || currentOrder?.shipstation || null;
@@ -557,6 +560,48 @@ export default function OrderDetailsPage() {
     }));
   }, [liveShipStationShipment]);
 
+  // Resolve the correct Ship From warehouse once warehouses & order/shipment metadata load
+  useEffect(() => {
+    if (!Array.isArray(warehouses) || warehouses.length === 0) return;
+    if (userSelectedWarehouseRef.current) return;
+
+    const ssWarehouseId =
+      liveShipStationShipment?.warehouse_id ||
+      currentOrder?.shipstationDetails?.warehouseId ||
+      '';
+    const custName = String(
+      currentOrder?.customer?.customerName || '',
+    )
+      .trim()
+      .toLowerCase();
+    const divName = String(
+      currentOrder?.division?.divisionName || '',
+    )
+      .trim()
+      .toLowerCase();
+
+    const matchedWarehouse =
+      warehouses.find(
+        (w) => ssWarehouseId && String(w.warehouse_id) === String(ssWarehouseId),
+      ) ||
+      warehouses.find((w) => {
+        const wName = String(w.name || '').trim().toLowerCase();
+        return (
+          (custName && (wName.includes(custName) || custName.includes(wName))) ||
+          (divName && (wName.includes(divName) || divName.includes(wName)))
+        );
+      }) ||
+      warehouses[0];
+
+    if (matchedWarehouse?.warehouse_id) {
+      setFulfillmentData((prev) =>
+        prev.shipFromId === matchedWarehouse.warehouse_id
+          ? prev
+          : { ...prev, shipFromId: matchedWarehouse.warehouse_id },
+      );
+    }
+  }, [warehouses, currentOrder, liveShipStationShipment]);
+
   useEffect(() => {
     const customerId = currentOrder?.customer?._id || currentOrder?.customer;
     if (customerId) {
@@ -643,6 +688,12 @@ export default function OrderDetailsPage() {
     setPurchasedLabelId(null);
     setRecentSplitOrders([]);
     selectedRateMetaRef.current = null;
+    userSelectedWarehouseRef.current = false;
+    setFulfillmentData({
+      shipFromId: '',
+      isResidential: false,
+      confirmation: 'none',
+    });
     if (isValidMongoId) dispatch(fetchOrderById(id));
     return () => {
       dispatch(clearCurrentOrder());
@@ -682,11 +733,7 @@ export default function OrderDetailsPage() {
         const res = await api.get('/shipstation/warehouses');
         let fetchedWarehouses = res?.data?.data?.warehouses || [];
         if (fetchedWarehouses.warehouses) fetchedWarehouses = fetchedWarehouses.warehouses;
-
         setWarehouses(fetchedWarehouses);
-        if (fetchedWarehouses.length > 0) {
-          setFulfillmentData(p => ({ ...p, shipFromId: p.shipFromId || fetchedWarehouses[0].warehouse_id }));
-        }
       } catch (err) {
         console.warn("ShipStation API Error:", err);
         toast.error("Could not load origin warehouses from ShipStation.");
@@ -2102,7 +2149,10 @@ export default function OrderDetailsPage() {
         fulfillOpen={fulfillOpen}
         setFulfillOpen={setFulfillOpen}
         fulfillmentData={fulfillmentData}
-        setFulfillmentData={setFulfillmentData}
+        setFulfillmentData={(updater) => {
+          userSelectedWarehouseRef.current = true;
+          setFulfillmentData(updater);
+        }}
         warehouses={warehouses}
         isLoadingWarehouses={isLoadingWarehouses}
         isLabelPurchased={isLabelPurchased}
@@ -2238,15 +2288,19 @@ export default function OrderDetailsPage() {
                   ...rateMeta,
                 };
               }}
-              onUpdateFulfillmentData={(patch) =>
-                setFulfillmentData((prev) => ({ ...prev, ...patch }))
-              }
+              onUpdateFulfillmentData={(patch) => {
+                if (patch && Object.prototype.hasOwnProperty.call(patch, 'shipFromId')) {
+                  userSelectedWarehouseRef.current = true;
+                }
+                setFulfillmentData((prev) => ({ ...prev, ...patch }));
+              }}
               onApplyRateConfig={(configUsed) => {
                 if (!configUsed) return;
 
-                if (configUsed.postalCode || configUsed.country) {
+                if (configUsed.city || configUsed.postalCode || configUsed.country) {
                   setAddress((prev) => ({
                     ...prev,
+                    ...(configUsed.city ? { city: configUsed.city } : {}),
                     ...(configUsed.postalCode ? { zip: configUsed.postalCode } : {}),
                     ...(configUsed.country ? { country: configUsed.country } : {}),
                   }));

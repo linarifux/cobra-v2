@@ -1,4 +1,5 @@
 import dotenv from "dotenv";
+import mongoose from "mongoose";
 dotenv.config();
 
 import { executeNetSuiteOrderFulfillment } from "./netsuiteController.js";
@@ -33,6 +34,17 @@ import {
   getRateShoppers,
   getRatesWithShipmentId,
   getFreightProviders,
+  connectFreightProviderAccount,
+  updateFreightProviderAccountCredentials,
+  disconnectFreightProviderAccount,
+  getFreightQuotes,
+  bookFreightShipment,
+  listFreightShipments,
+  getFreightShipmentById,
+  cancelFreightShipment,
+  listFreightShipmentDocuments,
+  getFreightShipmentTracking,
+  getFreightTrackingByNumber,
   getShipmentById,
   getShipments,
   getShipmentsByStoreId,
@@ -52,6 +64,38 @@ const escapeRegex = (str) =>
   String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const getTodayDateStr = () => new Date().toISOString().split("T")[0];
+
+const getNextWeekdayStr = () => {
+  const d = new Date();
+  if (d.getDay() === 6) d.setDate(d.getDate() + 2);
+  else if (d.getDay() === 0) d.setDate(d.getDate() + 1);
+  return d.toISOString().split("T")[0];
+};
+
+const cleanFreightZip = (zip, countryCode = "US") => {
+  const cleaned = String(zip || "").trim();
+  if (String(countryCode || "US").toUpperCase() === "US") {
+    return cleaned.split("-")[0].trim();
+  }
+  return cleaned;
+};
+
+const parseFreightMoney = (val) => {
+  if (val === undefined || val === null) return 0;
+  if (typeof val === "object") {
+    const n = Number(val.amount ?? val.value ?? 0);
+    return Number.isFinite(n) ? n : 0;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : 0;
+};
+
+const getRegisteredFreightProviderModel = () =>
+  mongoose.models.FreightProvider ||
+  Object.values(mongoose.models).find((m) =>
+    /freight/i.test(String(m?.modelName || "")),
+  ) ||
+  null;
 
 // Bounded concurrency helper to prevent ShipStation 429 bursts
 const runWithConcurrency = async (items, limit, worker) => {
@@ -275,8 +319,7 @@ const resolveCarrierForShipment = async ({
     }
   }
 
-  // 2b. If no explicit shipStationId was stored on Mongo Order, preserve existing ShipStation shipment's carrier_id
-  //     when its carrier_code matches the requested carrierType (prevents switching accounts on reload).
+  // 2b. Preserve existing ShipStation shipment's carrier_id when its carrier_code matches requested carrierType
   const existingSsId = formatShipStationId(existingShipmentCarrierId);
   const normReqType = String(carrierType || "").trim().toLowerCase();
   const normExistingCode = String(existingShipmentCarrierCode || "")
@@ -548,7 +591,6 @@ const buildShipStationShipmentBody = ({
       ? mapPackages(frontendPackages, totalWeight, { omitInvalidDims: true })
       : mapPackages([], totalWeight, { omitInvalidDims: true });
 
-  // Preserve ShipStation's existing paid totals on PUT so updating carrier/service never alters order financials
   const subtotal =
     order.items?.reduce(
       (acc, item) =>
@@ -624,7 +666,6 @@ const buildShipStationShipmentBody = ({
 
 // =====================================================================
 // SHARED HELPER: TWO-WAY INBOUND SYNC (SHIPSTATION -> COBRA ORDER)
-// Syncs Shipped (label_purchased), Label Voided -> Pending, Delivered, Hold, and Cancelled
 // =====================================================================
 
 const extractLabelDetailsFromShipStation = async (order, liveShipment) => {
@@ -1609,7 +1650,7 @@ export const fetchRateShoppers = catchAsync(async (req, res, next) => {
   }
 });
 
-// Rate Browser endpoint: queries ALL connected ShipStation carriers with exact parity to label purchase
+// Rate Browser endpoint: queries ALL connected ShipStation parcel carriers & LTL freight providers
 export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
   const { shipmentId } = req.params;
   const rateOptions = req.body.rate_options || {};
@@ -1637,16 +1678,69 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
       );
     }
 
-    const [ssCarriersRaw, divisionCarriers, allActiveCobraCarriers] =
-      await Promise.all([
-        getCarriers().catch(() => ({ carriers: [] })),
-        Carrier.find({ division: order.division, isActive: true })
-          .sort({ orderOfServices: 1, carrierType: 1 })
-          .lean(),
-        Carrier.find({ isActive: true })
-          .sort({ orderOfServices: 1, carrierType: 1 })
-          .lean(),
-      ]);
+    const FreightProviderModel = getRegisteredFreightProviderModel();
+
+    const [
+      ssCarriersRaw,
+      ssFreightRaw,
+      divisionCarriers,
+      allActiveCobraCarriers,
+      divisionFreightProviders,
+      allActiveFreightProviders,
+    ] = await Promise.all([
+      getCarriers().catch(() => ({ carriers: [] })),
+      getFreightProviders().catch(() => ({ freight_provider_accounts: [] })),
+      Carrier.find({ division: order.division, isActive: true })
+        .sort({ orderOfServices: 1, carrierType: 1 })
+        .lean(),
+      Carrier.find({ isActive: true })
+        .sort({ orderOfServices: 1, carrierType: 1 })
+        .lean(),
+      FreightProviderModel
+        ? FreightProviderModel.find({
+            division: order.division,
+            isActive: true,
+          }).lean()
+        : Promise.resolve([]),
+      FreightProviderModel
+        ? FreightProviderModel.find({ isActive: true }).lean()
+        : Promise.resolve([]),
+    ]);
+
+    // Only classify explicit LTL/freight codes as freight (never match "worldwide" on UPS parcel accounts)
+    const isExplicitFreightAccount = (code = "", name = "") => {
+      const c = String(code || "").trim().toLowerCase();
+      const n = String(name || "").trim().toLowerCase();
+      if (
+        c === "ups" ||
+        c === "ups_walleted" ||
+        c === "fedex" ||
+        c === "fedex_walleted" ||
+        c === "stamps_com" ||
+        c === "usps"
+      ) {
+        return false;
+      }
+      return (
+        c === "wwex" ||
+        c === "speedship" ||
+        c === "worldwide_express" ||
+        c === "unishippers" ||
+        c.includes("freight") ||
+        c.includes("ltl") ||
+        n.includes("wwe ltl") ||
+        n.includes("ltl") ||
+        n.includes("freight")
+      );
+    };
+
+    const getFpAccountId = (fp) =>
+      formatShipStationId(
+        fp?.shipStationAccountId ||
+          fp?.shipStationId ||
+          fp?.freight_provider_account_id ||
+          "",
+      );
 
     const customerCarrierBySsId = new Map();
     divisionCarriers.forEach((c) => {
@@ -1664,9 +1758,92 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
       }
     });
 
+    const customerFreightBySsId = new Map();
+    divisionFreightProviders.forEach((fp) => {
+      const ssId = getFpAccountId(fp);
+      if (ssId && !customerFreightBySsId.has(ssId)) {
+        customerFreightBySsId.set(ssId, fp);
+      }
+    });
+
+    const anyFreightBySsId = new Map();
+    allActiveFreightProviders.forEach((fp) => {
+      const ssId = getFpAccountId(fp);
+      if (ssId && !anyFreightBySsId.has(ssId)) {
+        anyFreightBySsId.set(ssId, fp);
+      }
+    });
+
     const allCarriersBySsId = new Map();
+    const allFreightBySsId = new Map();
     const packageMap = new Map();
 
+    // 1. Collect ALL ShipStation LTL freight accounts (/v2/freight/provider_accounts)
+    const ssFreightList = Array.isArray(ssFreightRaw?.freight_provider_accounts)
+      ? ssFreightRaw.freight_provider_accounts
+      : [];
+
+    ssFreightList.forEach((fp) => {
+      const ssId = formatShipStationId(
+        fp?.freight_provider_account_id || fp?.id || "",
+      );
+      if (!ssId) return;
+      const custFp = customerFreightBySsId.get(ssId) || null;
+      const anyFp = anyFreightBySsId.get(ssId) || null;
+      const matchedFp = custFp || anyFp;
+      const code = fp?.freight_provider_code || matchedFp?.providerCode || "WWEX";
+      const isWwex =
+        String(code).toUpperCase().includes("WWEX") ||
+        String(code).toUpperCase().includes("SPEEDSHIP") ||
+        String(fp?.nickname || "").toLowerCase().includes("worldwide") ||
+        String(fp?.nickname || "").toLowerCase().includes("wwe");
+      const friendly = isWwex
+        ? "Worldwide Express (WWE LTL)"
+        : fp?.nickname || code || "LTL Freight";
+      const displayName =
+        custFp?.accountName ||
+        fp?.nickname ||
+        matchedFp?.accountName ||
+        friendly;
+
+      allFreightBySsId.set(ssId, {
+        freight_provider_account_id: ssId,
+        freight_provider_code: code,
+        nickname: fp?.nickname || displayName,
+        shipStationId: ssId,
+        cobraCarrierId: matchedFp ? String(matchedFp._id) : "",
+        carrierType: code,
+        friendlyName: friendly,
+        accountName: displayName,
+        accountNumber: ssId,
+        isCustomerCarrier: Boolean(custFp),
+        isFreight: true,
+        services: [],
+      });
+    });
+
+    allActiveFreightProviders.forEach((fp) => {
+      const ssId = getFpAccountId(fp);
+      if (!ssId || allFreightBySsId.has(ssId)) return;
+      const isCust = customerFreightBySsId.has(ssId);
+      const code = fp.providerCode || fp.carrierType || "WWEX";
+      allFreightBySsId.set(ssId, {
+        freight_provider_account_id: ssId,
+        freight_provider_code: code,
+        nickname: fp.accountName || code || ssId,
+        shipStationId: ssId,
+        cobraCarrierId: String(fp._id),
+        carrierType: code,
+        friendlyName: code || "LTL Freight",
+        accountName: fp.accountName || code || ssId,
+        accountNumber: ssId,
+        isCustomerCarrier: isCust,
+        isFreight: true,
+        services: [],
+      });
+    });
+
+    // 2. Collect ALL ShipStation parcel carriers (/v2/carriers — includes UPS by Worldwide Express)
     const ssCarriersList = Array.isArray(ssCarriersRaw?.carriers)
       ? ssCarriersRaw.carriers
       : [];
@@ -1675,6 +1852,37 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
       if (sc?.disabled_by_billing_plan === true) return;
       const ssId = formatShipStationId(sc.carrier_id);
       if (!ssId) return;
+
+      const rawCode = sc.carrier_code || "";
+      const rawName = sc.nickname || sc.friendly_name || rawCode || ssId;
+
+      if (allFreightBySsId.has(ssId) || isExplicitFreightAccount(rawCode, rawName)) {
+        if (!allFreightBySsId.has(ssId)) {
+          const custFp = customerFreightBySsId.get(ssId) || null;
+          const anyFp = anyFreightBySsId.get(ssId) || null;
+          const matchedFp = custFp || anyFp;
+          allFreightBySsId.set(ssId, {
+            freight_provider_account_id: ssId,
+            freight_provider_code: rawCode || matchedFp?.providerCode || "WWEX",
+            nickname: sc.nickname || sc.friendly_name || rawName,
+            shipStationId: ssId,
+            cobraCarrierId: matchedFp ? String(matchedFp._id) : "",
+            carrierType: rawCode || matchedFp?.providerCode || "WWEX",
+            friendlyName: sc.friendly_name || "Worldwide Express (WWE LTL)",
+            accountName:
+              custFp?.accountName ||
+              sc.nickname ||
+              matchedFp?.accountName ||
+              sc.friendly_name ||
+              "WWE LTL",
+            accountNumber: sc.account_number || ssId,
+            isCustomerCarrier: Boolean(custFp),
+            isFreight: true,
+            services: [],
+          });
+        }
+        return;
+      }
 
       const customerCobra = customerCarrierBySsId.get(ssId) || null;
       const fallbackCobra = anyCobraCarrierBySsId.get(ssId) || null;
@@ -1699,8 +1907,10 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
         accountName: displayName,
         accountNumber: sc.account_number || matchedCobra?.accountNumber || "",
         isCustomerCarrier: Boolean(customerCobra),
+        isFreight: false,
         cobraCarrier: matchedCobra,
         customerCobraCarrier: customerCobra,
+        services: Array.isArray(sc.services) ? sc.services : [],
       });
 
       if (Array.isArray(sc.packages)) {
@@ -1743,7 +1953,9 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
 
     allActiveCobraCarriers.forEach((c) => {
       const ssId = formatShipStationId(c.shipStationId);
-      if (!ssId || allCarriersBySsId.has(ssId)) return;
+      if (!ssId || allCarriersBySsId.has(ssId) || allFreightBySsId.has(ssId)) {
+        return;
+      }
       const isCust = customerCarrierBySsId.has(ssId);
       allCarriersBySsId.set(ssId, {
         shipStationId: ssId,
@@ -1752,29 +1964,46 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
         accountName: c.accountName || c.carrierType || ssId,
         accountNumber: c.accountNumber || "",
         isCustomerCarrier: isCust,
+        isFreight: false,
         cobraCarrier: c,
         customerCobraCarrier: isCust ? c : null,
+        services: [],
       });
     });
 
-    const configuredCarrierSummaries = Array.from(allCarriersBySsId.values())
-      .map((entry) => ({
+    const configuredCarrierSummaries = [
+      ...Array.from(allCarriersBySsId.values()).map((entry) => ({
         cobraCarrierId: entry.cobraCarrier ? String(entry.cobraCarrier._id) : "",
         shipStationId: entry.shipStationId,
         carrierType: entry.cobraCarrier?.carrierType || entry.carrierCode,
+        friendlyName: entry.friendlyName,
         accountName: entry.accountName,
         accountNumber: entry.accountNumber,
         isCustomerCarrier: entry.isCustomerCarrier,
+        isFreight: false,
         enabledServiceCodes: (entry.customerCobraCarrier?.enabledServices || [])
           .filter((s) => s.isActive)
           .map((s) => s.serviceCode),
-      }))
-      .sort((a, b) => {
-        if (a.isCustomerCarrier !== b.isCustomerCarrier) {
-          return a.isCustomerCarrier ? -1 : 1;
-        }
-        return String(a.accountName).localeCompare(String(b.accountName));
-      });
+        services: entry.services,
+      })),
+      ...Array.from(allFreightBySsId.values()).map((entry) => ({
+        cobraCarrierId: entry.cobraCarrierId,
+        shipStationId: entry.shipStationId,
+        carrierType: entry.carrierType,
+        friendlyName: entry.friendlyName,
+        accountName: entry.accountName,
+        accountNumber: entry.accountNumber,
+        isCustomerCarrier: entry.isCustomerCarrier,
+        isFreight: true,
+        enabledServiceCodes: [],
+        services: [],
+      })),
+    ].sort((a, b) => {
+      if (a.isCustomerCarrier !== b.isCustomerCarrier) {
+        return a.isCustomerCarrier ? -1 : 1;
+      }
+      return String(a.accountName).localeCompare(String(b.accountName));
+    });
 
     const packageOptions = [
       {
@@ -1805,7 +2034,7 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
         }),
     ];
 
-    if (allCarriersBySsId.size === 0) {
+    if (allCarriersBySsId.size === 0 && allFreightBySsId.size === 0) {
       return res.status(200).json({
         status: "success",
         results: 0,
@@ -1815,12 +2044,14 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
             totalConfiguredCarriers: 0,
             availableCarriersCount: 0,
             configuredCarriers: [],
+            freightProviders: [],
             packageOptions,
             carrierErrors: [
               {
                 carrierId: null,
                 carrierName: "Configuration",
-                message: "No connected ShipStation carriers were found.",
+                message:
+                  "No connected ShipStation carriers or freight providers were found.",
               },
             ],
           },
@@ -1834,7 +2065,9 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
     let targetCarrierIds =
       requestedFilterId && allCarriersBySsId.has(requestedFilterId)
         ? [requestedFilterId]
-        : Array.from(allCarriersBySsId.keys());
+        : requestedFilterId && allFreightBySsId.has(requestedFilterId)
+          ? []
+          : Array.from(allCarriersBySsId.keys());
 
     if (
       requestedPackageCode &&
@@ -1856,19 +2089,23 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
     const orderAddr = order.shippingAddress || {};
     const toOverride = overrides.shipTo || {};
 
+    const resolvedToCountry = normalizeCountry(
+      toOverride.country || orderAddr.country || "US",
+    );
+    const resolvedFromCountry = normalizeCountry(shipFrom.country_code || "US");
+    const isInternationalShipment = resolvedToCountry !== resolvedFromCountry;
+
     const shipTo = {
       name: toOverride.name || orderAddr.recipientName || "Customer",
       company_name: toOverride.companyName ?? orderAddr.companyName ?? "",
-      phone: toOverride.phone || orderAddr.phone || "",
+      phone: toOverride.phone || orderAddr.phone || "0000000000",
       email: toOverride.email || orderAddr.email || "",
       address_line1: toOverride.line1 || orderAddr.line1 || "123 Main St",
       address_line2: toOverride.line2 ?? orderAddr.line2 ?? "",
       city_locality: toOverride.city || orderAddr.city || "",
       state_province: toOverride.state || orderAddr.state || "",
       postal_code: toOverride.postalCode || orderAddr.zip || "",
-      country_code: normalizeCountry(
-        toOverride.country || orderAddr.country || "US",
-      ),
+      country_code: resolvedToCountry,
       address_residential_indicator:
         overrides.isResidential === true
           ? "yes"
@@ -1928,7 +2165,36 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
 
     const confirmation = String(overrides.confirmation || "none").trim() || "none";
 
-    // Identical rate-affecting properties as buildShipStationShipmentBody
+    // Include international customs declaration when shipping cross-border (e.g. US -> Canada)
+    const customsBlock = isInternationalShipment
+      ? {
+          contents: "merchandise",
+          non_delivery: "return_to_sender",
+          customs_items:
+            Array.isArray(order.items) && order.items.length > 0
+              ? order.items.map((item) => ({
+                  description: String(
+                    item.name || item.sku || "Merchandise",
+                  ).slice(0, 100),
+                  quantity: Math.max(1, parseInt(item.quantity, 10) || 1),
+                  value: {
+                    currency: "usd",
+                    amount: Math.max(1, Number(item.unitPrice) || 10),
+                  },
+                  country_of_origin: resolvedFromCountry,
+                  ...(item.sku ? { sku: String(item.sku).slice(0, 50) } : {}),
+                }))
+              : [
+                  {
+                    description: "Merchandise",
+                    quantity: 1,
+                    value: { currency: "usd", amount: 25 },
+                    country_of_origin: resolvedFromCountry,
+                  },
+                ],
+        }
+      : undefined;
+
     const buildPayloadForCarriers = (carrierIds, stripPackageCode = false) => ({
       shipment: {
         validate_address: "no_validation",
@@ -1937,6 +2203,7 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
         ship_to: shipTo,
         confirmation,
         insurance_provider: "none",
+        ...(customsBlock ? { customs: customsBlock } : {}),
         packages: stripPackageCode
           ? ratePackages.map(({ package_code, ...rest }) => rest)
           : ratePackages,
@@ -1951,12 +2218,17 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
     const rawRates = [];
     const carrierErrors = [];
 
-    try {
-      const batchResp = await getRates(
-        buildPayloadForCarriers(targetCarrierIds, false),
-      );
-      const rateResp = batchResp?.rate_response || {};
+    const collectRateResponse = (rateResp) => {
+      if (!rateResp || typeof rateResp !== "object") return;
       if (Array.isArray(rateResp.rates)) rawRates.push(...rateResp.rates);
+      // Include invalid_rates that carry a valid shipping_amount (e.g. international/residential warnings)
+      if (Array.isArray(rateResp.invalid_rates)) {
+        rateResp.invalid_rates.forEach((ir) => {
+          if (Number(ir?.shipping_amount?.amount) > 0) {
+            rawRates.push(ir);
+          }
+        });
+      }
       if (Array.isArray(rateResp.errors)) {
         rateResp.errors.forEach((err) => {
           const cid = formatShipStationId(err.carrier_id);
@@ -1973,46 +2245,41 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
           });
         });
       }
-    } catch {
-      await runWithConcurrency(targetCarrierIds, 5, async (cid) => {
-        const matched = allCarriersBySsId.get(cid);
-        try {
-          const singleResp = await getRates(
-            buildPayloadForCarriers([cid], false),
-          );
-          const rList = singleResp?.rate_response?.rates || [];
-          rawRates.push(...rList);
-          const errs = singleResp?.rate_response?.errors || [];
-          errs.forEach((err) => {
-            carrierErrors.push({
-              carrierId: cid,
-              carrierName:
-                matched?.accountName ||
-                matched?.friendlyName ||
-                err.carrier_code ||
-                "Carrier",
-              message: err.message || "Unable to calculate rates.",
-            });
-          });
-        } catch (singleErr) {
+    };
+
+    if (targetCarrierIds.length > 0) {
+      try {
+        const batchResp = await getRates(
+          buildPayloadForCarriers(targetCarrierIds, false),
+        );
+        collectRateResponse(batchResp?.rate_response);
+      } catch {
+        await runWithConcurrency(targetCarrierIds, 5, async (cid) => {
+          const matched = allCarriersBySsId.get(cid);
           try {
-            const retryResp = await getRates(
-              buildPayloadForCarriers([cid], true),
+            const singleResp = await getRates(
+              buildPayloadForCarriers([cid], false),
             );
-            const rList = retryResp?.rate_response?.rates || [];
-            rawRates.push(...rList);
-          } catch (retryErr) {
-            carrierErrors.push({
-              carrierId: cid,
-              carrierName: matched?.accountName || matched?.friendlyName || cid,
-              message:
-                retryErr.message ||
-                singleErr.message ||
-                "Carrier rate request failed.",
-            });
+            collectRateResponse(singleResp?.rate_response);
+          } catch (singleErr) {
+            try {
+              const retryResp = await getRates(
+                buildPayloadForCarriers([cid], true),
+              );
+              collectRateResponse(retryResp?.rate_response);
+            } catch (retryErr) {
+              carrierErrors.push({
+                carrierId: cid,
+                carrierName: matched?.accountName || matched?.friendlyName || cid,
+                message:
+                  retryErr.message ||
+                  singleErr.message ||
+                  "Carrier rate request failed.",
+              });
+            }
           }
-        }
-      });
+        });
+      }
     }
 
     const dedupeMap = new Map();
@@ -2044,7 +2311,7 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
 
       const packageType = r.package_type || "package";
       const normalized = {
-        rateId: r.rate_id,
+        rateId: r.rate_id || `${ssCarrierId}-${r.service_code}-${totalCost}`,
         carrierId: ssCarrierId,
         cobraCarrierId: anyCobra ? String(anyCobra._id) : "",
         cobraCarrierType: anyCobra?.carrierType || r.carrier_code || "",
@@ -2076,10 +2343,12 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
         estimatedDeliveryDate: r.estimated_delivery_date || null,
         guaranteedService: Boolean(r.guaranteed_service),
         trackable: Boolean(r.trackable),
+        isFreight: false,
         rateAttributes: Array.isArray(r.rate_attributes) ? r.rate_attributes : [],
-        warningMessages: Array.isArray(r.warning_messages)
-          ? r.warning_messages
-          : [],
+        warningMessages: [
+          ...(Array.isArray(r.warning_messages) ? r.warning_messages : []),
+          ...(Array.isArray(r.error_messages) ? r.error_messages : []),
+        ],
         isCustomerCarrier: Boolean(carrierMeta?.isCustomerCarrier),
         isEnabledInCobra: enabledSet.has(r.service_code),
       };
@@ -2098,6 +2367,273 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
       }
     });
 
+    // Fetch LTL Freight offers when freight is explicitly requested or weight >= 100 lbs
+    const totalOrderLbs =
+      ratePackages.reduce((s, p) => s + Number(p.weight?.value || 0), 0) / 16;
+    const isFreightFilterSelected =
+      Boolean(requestedFilterId) && allFreightBySsId.has(requestedFilterId);
+    const shouldQueryFreight =
+      overrides.requestFreightQuotes === true ||
+      isFreightFilterSelected ||
+      totalOrderLbs >= 100;
+
+    const targetFreightAccounts = isFreightFilterSelected
+      ? [allFreightBySsId.get(requestedFilterId)]
+      : shouldQueryFreight
+        ? Array.from(allFreightBySsId.values())
+        : [];
+
+    if (targetFreightAccounts.length > 0) {
+      const freightShipFrom = {
+        name: shipFrom.name || "MI-KRO Industries",
+        company_name: shipFrom.company_name || shipFrom.name || "MI-KRO Industries",
+        phone: shipFrom.phone || "6096940521",
+        address_line1: shipFrom.address_line1 || "1509 RT 38",
+        ...(shipFrom.address_line2 ? { address_line2: shipFrom.address_line2 } : {}),
+        city_locality: shipFrom.city_locality,
+        state_province: shipFrom.state_province,
+        postal_code: cleanFreightZip(shipFrom.postal_code, shipFrom.country_code),
+        country_code: shipFrom.country_code || "US",
+        location_type: "commercial",
+      };
+
+      const freightShipTo = {
+        name: shipTo.name || "Customer",
+        company_name: shipTo.company_name || shipTo.name || "Consignee",
+        phone: shipTo.phone || "0000000000",
+        address_line1: shipTo.address_line1 || "123 Main St",
+        ...(shipTo.address_line2 ? { address_line2: shipTo.address_line2 } : {}),
+        city_locality: shipTo.city_locality,
+        state_province: shipTo.state_province,
+        postal_code: cleanFreightZip(shipTo.postal_code, shipTo.country_code),
+        country_code: shipTo.country_code || "US",
+        location_type: overrides.isResidential === true ? "residential" : "commercial",
+      };
+
+      const buildHandlingUnits = (useMinPalletEstimate = false) =>
+        ratePackages.map((pkg, idx) => {
+          const rawWeightOz = Number(pkg.weight?.value || 16);
+          const weightLbs = useMinPalletEstimate
+            ? 150
+            : Math.max(1, Math.ceil(rawWeightOz / 16));
+          const dims = useMinPalletEstimate
+            ? { length: 48, width: 40, height: 48 }
+            : {
+                length: Math.max(1, Math.round(Number(pkg.dimensions?.length) || 48)),
+                width: Math.max(1, Math.round(Number(pkg.dimensions?.width) || 40)),
+                height: Math.max(1, Math.round(Number(pkg.dimensions?.height) || 48)),
+              };
+
+          return {
+            type: "pallet",
+            quantity: 1,
+            length: dims.length,
+            width: dims.width,
+            height: dims.height,
+            dimension_unit: "inch",
+            stackable: true,
+            commodities: [
+              {
+                description: String(
+                  order.items?.[idx]?.name ||
+                    order.items?.[0]?.name ||
+                    "Palletized Commercial Freight",
+                ).slice(0, 200),
+                quantity: Math.max(1, Number(order.items?.[idx]?.quantity) || 1),
+                weight: weightLbs,
+                weight_unit: "pound",
+                packaging_type: "carton",
+                freight_class: "70",
+              },
+            ],
+          };
+        });
+
+      const extractFreightOffers = (resp) => {
+        if (!resp || typeof resp !== "object") return [];
+        const candidates = [
+          resp.offers,
+          resp.quotes,
+          resp.rates,
+          resp.freight_quotes,
+          resp.data?.offers,
+          resp.data?.quotes,
+          resp.data?.rates,
+        ];
+        for (const list of candidates) {
+          if (Array.isArray(list) && list.length > 0) return list;
+        }
+        return [];
+      };
+
+      const parseOfferCharges = (offer) => {
+        const total = parseFreightMoney(
+          offer.total_charges ??
+            offer.total_price ??
+            offer.total_cost ??
+            offer.total_amount ??
+            offer.price ??
+            offer.shipment_cost ??
+            offer.amount ??
+            0,
+        );
+        let base = parseFreightMoney(
+          offer.base_charge ??
+            offer.base_rate ??
+            offer.base_price ??
+            offer.shipping_amount ??
+            0,
+        );
+        let fuelOrOther = parseFreightMoney(
+          offer.fuel_surcharge ?? offer.accessorial_charges ?? 0,
+        );
+
+        if (Array.isArray(offer.charges) && offer.charges.length > 0) {
+          let sumBase = 0;
+          let sumOther = 0;
+          offer.charges.forEach((ch) => {
+            const amt = parseFreightMoney(ch.amount ?? ch.charge ?? ch.price ?? 0);
+            const t = String(ch.type || ch.code || ch.description || "").toLowerCase();
+            if (t.includes("base") || t.includes("linehaul") || t.includes("freight")) {
+              sumBase += amt;
+            } else {
+              sumOther += amt;
+            }
+          });
+          if (sumBase > 0) base = sumBase;
+          if (sumOther > 0) fuelOrOther = sumOther;
+        }
+
+        if (base <= 0 && total > 0) {
+          base = Math.max(0, total - fuelOrOther);
+        }
+        if (fuelOrOther <= 0 && total > base) {
+          fuelOrOther = Math.max(0, total - base);
+        }
+
+        return {
+          total: Math.round((total > 0 ? total : base + fuelOrOther) * 100) / 100,
+          base: Math.round(base * 100) / 100,
+          other: Math.round(fuelOrOther * 100) / 100,
+        };
+      };
+
+      await runWithConcurrency(targetFreightAccounts, 3, async (fp) => {
+        let usedEstimatedPallet = false;
+        let quoteResp = null;
+
+        const baseFreightBody = {
+          freight_provider_account_id: fp.shipStationId,
+          pickup_details: {
+            pickup_date: getNextWeekdayStr(),
+            ready_time: "09:00",
+            close_time: "16:30",
+          },
+          ship_from: freightShipFrom,
+          ship_to: freightShipTo,
+        };
+
+        try {
+          quoteResp = await getFreightQuotes({
+            ...baseFreightBody,
+            handling_units: buildHandlingUnits(totalOrderLbs < 100),
+          });
+          usedEstimatedPallet = totalOrderLbs < 100;
+        } catch (freightErr) {
+          carrierErrors.push({
+            carrierId: fp.shipStationId,
+            carrierName: `${fp.accountName} (LTL Freight)`,
+            message:
+              freightErr.message || "Unable to calculate LTL freight quotes.",
+          });
+          return;
+        }
+
+        const offers = extractFreightOffers(quoteResp);
+        if (offers.length === 0) return;
+
+        availableCarrierIdSet.add(fp.shipStationId);
+
+        offers.forEach((offer, idx) => {
+          const charges = parseOfferCharges(offer);
+          const offerId =
+            offer.offer_id ||
+            offer.quote_id ||
+            offer.rate_id ||
+            quoteResp?.freight_shipment_id ||
+            `${fp.shipStationId}-offer-${idx}`;
+          const carrierName =
+            offer.carrier_name ||
+            offer.carrier?.name ||
+            offer.carrier_friendly_name ||
+            fp.friendlyName ||
+            fp.accountName;
+          const scacOrCode =
+            offer.carrier_scac ||
+            offer.scac ||
+            offer.carrier?.scac ||
+            offer.carrier_code ||
+            fp.carrierType ||
+            "WWEX";
+          const serviceCode =
+            offer.service_code || offer.service_level_code || scacOrCode;
+          const rawServiceName =
+            offer.service_name ||
+            offer.service_type ||
+            offer.service_level ||
+            "Standard LTL";
+          const serviceName = rawServiceName
+            .toLowerCase()
+            .includes(carrierName.toLowerCase())
+            ? rawServiceName
+            : `${carrierName} — ${rawServiceName}`;
+
+          const normalizedOffer = {
+            rateId: String(offerId),
+            carrierId: fp.shipStationId,
+            cobraCarrierId: fp.cobraCarrierId || "",
+            cobraCarrierType: fp.carrierType || "WWEX",
+            accountName: fp.accountName,
+            accountNumber: fp.shipStationId,
+            carrierCode: scacOrCode,
+            carrierFriendlyName: carrierName,
+            serviceCode,
+            serviceName,
+            packageType: "pallet",
+            shippingAmount: charges.base,
+            insuranceAmount: 0,
+            confirmationAmount: 0,
+            otherAmount: charges.other,
+            shipmentCost: charges.total,
+            transitDays:
+              offer.transit_days !== undefined && offer.transit_days !== null
+                ? Number(offer.transit_days)
+                : offer.delivery_days !== undefined && offer.delivery_days !== null
+                  ? Number(offer.delivery_days)
+                  : null,
+            carrierDeliveryDays: offer.carrier_delivery_days || null,
+            estimatedDeliveryDate:
+              offer.estimated_delivery_date || offer.delivery_date || null,
+            guaranteedService: Boolean(offer.guaranteed_service || offer.is_guaranteed),
+            trackable: true,
+            isFreight: true,
+            isEstimatedPallet: usedEstimatedPallet,
+            rateAttributes: [],
+            warningMessages: Array.isArray(offer.warning_messages)
+              ? offer.warning_messages
+              : [],
+            isCustomerCarrier: Boolean(fp.isCustomerCarrier),
+            isEnabledInCobra: Boolean(fp.isCustomerCarrier),
+          };
+
+          const dedupeKey = `${fp.shipStationId}|${serviceCode}|${offerId}|${normalizedOffer.shipmentCost}`;
+          if (!dedupeMap.has(dedupeKey)) {
+            dedupeMap.set(dedupeKey, normalizedOffer);
+          }
+        });
+      });
+    }
+
     const normalizedRates = Array.from(dedupeMap.values()).sort((a, b) => {
       if (a.shipmentCost !== b.shipmentCost) return a.shipmentCost - b.shipmentCost;
       const daysA = a.transitDays ?? 999;
@@ -2111,9 +2647,11 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
       data: {
         rates: normalizedRates,
         meta: {
-          totalConfiguredCarriers: allCarriersBySsId.size,
+          totalConfiguredCarriers:
+            allCarriersBySsId.size + allFreightBySsId.size,
           availableCarriersCount: availableCarrierIdSet.size,
           configuredCarriers: configuredCarrierSummaries,
+          freightProviders: Array.from(allFreightBySsId.values()),
           packageOptions,
           carrierErrors,
         },
@@ -2494,7 +3032,6 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
   }
 
   try {
-    // 1. Pre-fetch existing ShipStation shipment so we preserve its carrier fallback & paid amounts
     let existingLiveShipment = null;
     try {
       existingLiveShipment = await getShipmentById(shipmentId);
@@ -2518,8 +3055,6 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     const shipFrom = await resolveShipFromAddress(shipFromId);
     const displayId = order.orderNumber || order._id.toString();
 
-    // 2. PUT exact selected carrier, service, packages, ship_from, ship_to, confirmation, ship_date
-    //    (Matches fetchRatesWithShipmentId 1-to-1 and never silently downgrades package_code)
     const fullShipmentBody = buildShipStationShipmentBody({
       order,
       displayId,
@@ -2545,19 +3080,16 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
         : {}),
     };
 
-    // Strict mode: do NOT silently swap package_code on label purchase (prevents unexpected price jumps)
     await updateShipmentSafely(shipmentId, shipmentUpdatePayload, {
       allowPackageFallback: false,
     });
 
-    // Ensure division tag is attached on ShipStation before purchasing the label
     await syncShipmentDivisionTag(
       shipmentId,
       order,
       existingLiveShipment?.tags || [],
     );
 
-    // 3. Purchase label on the updated shipment (strictly valid v2 label-format properties)
     const labelPayload = {
       validate_address: "no_validation",
       label_layout: "4x6",
@@ -2628,7 +3160,6 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
       ? Math.round((labelShipmentCost + labelInsuranceCost) * 100) / 100
       : Number(quotedShippingCost ?? order.shippingDetails?.shippingCost ?? 0);
 
-    // 4. Persist the exact purchased carrier/service/shipStationId/cost onto the COBRA order
     const purchasedCarrierId = formatShipStationId(
       labelResponse.carrier_id || resolvedCarrier.shipStationId,
     );
@@ -2994,7 +3525,7 @@ export const cancelOrderShipment = catchAsync(async (req, res, next) => {
       shipmentTracker.statusHistory.push({
         status: "Shipment Cancelled",
         notes:
-          "Shipment cancelled in ShipStation; COBRA order marked as Cancelled.",
+          "Shipment cancelled in ShipStation; COBRA order status synced to Cancelled.",
       });
       await shipmentTracker.save();
     }
@@ -3013,6 +3544,10 @@ export const cancelOrderShipment = catchAsync(async (req, res, next) => {
   }
 });
 
+// =====================================================================
+// V2 FREIGHT (LTL) PROVIDER ACCOUNTS, QUOTES, SHIPMENTS & TRACKING
+// =====================================================================
+
 export const fetchFreightProviders = catchAsync(async (req, res, next) => {
   try {
     const response = await getFreightProviders({
@@ -3029,6 +3564,521 @@ export const fetchFreightProviders = catchAsync(async (req, res, next) => {
     return next(new AppError(`ShipStation Error: ${error.message}`, 502));
   }
 });
+
+export const connectFreightProvider = catchAsync(async (req, res, next) => {
+  if (!req.body || Object.keys(req.body).length === 0) {
+    return next(
+      new AppError("Freight provider connection payload is required.", 400),
+    );
+  }
+
+  try {
+    const account = await connectFreightProviderAccount(req.body);
+    res.status(201).json({
+      status: "success",
+      message: "Freight provider account connected successfully.",
+      data: { providerAccount: account },
+    });
+  } catch (error) {
+    return next(
+      new AppError(`ShipStation Freight Connect Error: ${error.message}`, 502),
+    );
+  }
+});
+
+export const updateFreightProviderCredentials = catchAsync(
+  async (req, res, next) => {
+    const { accountId } = req.params;
+    if (!accountId) {
+      return next(new AppError("Freight provider account ID is required.", 400));
+    }
+    if (!req.body || Object.keys(req.body).length === 0) {
+      return next(new AppError("Credentials payload is required.", 400));
+    }
+
+    try {
+      const formattedAccountId = formatShipStationId(accountId);
+      const updated = await updateFreightProviderAccountCredentials(
+        formattedAccountId,
+        req.body,
+      );
+      res.status(200).json({
+        status: "success",
+        message: "Freight provider credentials updated successfully.",
+        data: { providerAccount: updated },
+      });
+    } catch (error) {
+      return next(
+        new AppError(
+          `ShipStation Freight Credentials Update Error: ${error.message}`,
+          502,
+        ),
+      );
+    }
+  },
+);
+
+export const disconnectFreightProvider = catchAsync(async (req, res, next) => {
+  const { accountId } = req.params;
+  if (!accountId) {
+    return next(new AppError("Freight provider account ID is required.", 400));
+  }
+
+  try {
+    const formattedAccountId = formatShipStationId(accountId);
+    await disconnectFreightProviderAccount(formattedAccountId);
+    res.status(204).json({ status: "success", data: null });
+  } catch (error) {
+    return next(
+      new AppError(
+        `ShipStation Freight Disconnect Error: ${error.message}`,
+        502,
+      ),
+    );
+  }
+});
+
+// Supports inline ShipStation V2 quote payloads OR COBRA orderId auto-hydration
+export const fetchFreightQuotes = catchAsync(async (req, res, next) => {
+  const {
+    orderId,
+    warehouseId,
+    isResidential = false,
+    freight_provider_account_id,
+    freightProviderAccountId,
+    ...restBody
+  } = req.body || {};
+
+  const resolvedAccountId = formatShipStationId(
+    freight_provider_account_id || freightProviderAccountId || "",
+  );
+
+  if (!resolvedAccountId) {
+    return next(
+      new AppError(
+        "freight_provider_account_id is required to get freight quotes.",
+        400,
+      ),
+    );
+  }
+
+  const quotePayload = {
+    ...restBody,
+    freight_provider_account_id: resolvedAccountId,
+    pickup_details: restBody.pickup_details || {
+      pickup_date: restBody.ship_date || getNextWeekdayStr(),
+      ready_time: "09:00",
+      close_time: "16:30",
+    },
+  };
+  delete quotePayload.ship_date;
+
+  // Optional COBRA order hydration when quoting inline from an OrderDetails view
+  if (orderId && !quotePayload.shipment_id) {
+    const order = await Order.findById(orderId)
+      .select("shippingAddress shipstationDetails")
+      .lean();
+    if (!order) {
+      return next(new AppError("Order not found in database.", 404));
+    }
+
+    if (!quotePayload.ship_from) {
+      const origin = await resolveShipFromAddress(warehouseId);
+      quotePayload.ship_from = {
+        name: origin.name,
+        company_name: origin.company_name,
+        phone: origin.phone,
+        address_line1: origin.address_line1,
+        ...(origin.address_line2 ? { address_line2: origin.address_line2 } : {}),
+        city_locality: origin.city_locality,
+        state_province: origin.state_province,
+        postal_code: cleanFreightZip(origin.postal_code, origin.country_code),
+        country_code: origin.country_code,
+        location_type: "commercial",
+      };
+    }
+
+    if (!quotePayload.ship_to && order.shippingAddress) {
+      const addr = order.shippingAddress;
+      const toCountry = normalizeCountry(addr.country || "US");
+      quotePayload.ship_to = {
+        name: addr.recipientName || "",
+        company_name: addr.companyName || addr.recipientName || "Consignee",
+        phone: addr.phone || "0000000000",
+        ...(addr.email ? { email: addr.email } : {}),
+        address_line1: addr.line1 || "",
+        ...(addr.line2 ? { address_line2: addr.line2 } : {}),
+        city_locality: addr.city || "",
+        state_province: addr.state || "",
+        postal_code: cleanFreightZip(addr.zip, toCountry),
+        country_code: toCountry,
+        location_type: isResidential ? "residential" : "commercial",
+      };
+    }
+  }
+
+  try {
+    const response = await getFreightQuotes(quotePayload);
+    const quotes =
+      response?.offers || response?.quotes || response?.rates || [];
+
+    res.status(200).json({
+      status: "success",
+      results: Array.isArray(quotes) ? quotes.length : 0,
+      data: response,
+    });
+  } catch (error) {
+    return next(
+      new AppError(`ShipStation Freight Quote Error: ${error.message}`, 502),
+    );
+  }
+});
+
+// Books an LTL freight offer on ShipStation and optionally syncs BOL/PRO & cost onto a COBRA Order
+export const bookOrderFreightShipment = catchAsync(async (req, res, next) => {
+  const {
+    orderId,
+    freight_provider_account_id,
+    freightProviderAccountId,
+    ...restBody
+  } = req.body || {};
+
+  const resolvedAccountId = formatShipStationId(
+    freight_provider_account_id || freightProviderAccountId || "",
+  );
+
+  if (!resolvedAccountId) {
+    return next(
+      new AppError(
+        "freight_provider_account_id is required to book a freight shipment.",
+        400,
+      ),
+    );
+  }
+
+  const bookingPayload = {
+    ...restBody,
+    freight_provider_account_id: resolvedAccountId,
+  };
+
+  try {
+    const bookedShipment = await bookFreightShipment(bookingPayload);
+
+    let updatedOrder = null;
+    if (orderId && /^[0-9a-fA-F]{24}$/.test(String(orderId))) {
+      const order = await Order.findById(orderId);
+      if (order) {
+        const freightShipmentId =
+          bookedShipment?.freight_shipment_id ||
+          bookedShipment?.shipment_id ||
+          "";
+        const bolNumber =
+          bookedShipment?.bol_number ||
+          bookedShipment?.bill_of_lading_number ||
+          "";
+        const proNumber =
+          bookedShipment?.pro_number ||
+          bookedShipment?.tracking_number ||
+          "";
+        const trackingRef = proNumber || bolNumber;
+
+        const billedCost = parseFreightMoney(
+          bookedShipment?.total_charges ??
+            bookedShipment?.total_cost ??
+            bookedShipment?.shipment_cost ??
+            bookedShipment?.cost ??
+            0,
+        );
+
+        order.status = "Shipped";
+        if (!order.shipmentCreatedAt) order.shipmentCreatedAt = new Date();
+        if (!order.shippedAt) order.shippedAt = new Date();
+
+        if (trackingRef) {
+          order.shippingDetails.trackingNumber = String(trackingRef).trim();
+        }
+        if (billedCost > 0) {
+          order.shippingDetails.shippingCost = Math.round(billedCost * 100) / 100;
+        }
+        order.shippingDetails.shipStationId = resolvedAccountId;
+        if (bookedShipment?.carrier_code) {
+          order.shippingDetails.carrierType = bookedShipment.carrier_code;
+        }
+        if (bookedShipment?.service_code) {
+          order.shippingDetails.serviceCode = bookedShipment.service_code;
+        }
+
+        order.shipstationDetails = {
+          ...order.shipstationDetails,
+          orderId:
+            bookedShipment?.shipment_id ||
+            order.shipstationDetails?.orderId ||
+            freightShipmentId,
+          labelId: freightShipmentId || order.shipstationDetails?.labelId,
+          orderStatus: bookedShipment?.status || "booked",
+        };
+
+        await order.save();
+        updatedOrder = order;
+
+        const divisionId = order.division?._id || order.division;
+        let tracker = await Shipment.findOne({ order: order._id });
+        const historyNote = `LTL Freight booked (Freight ID: ${
+          freightShipmentId || "N/A"
+        }${bolNumber ? `, BOL: ${bolNumber}` : ""}${
+          proNumber ? `, PRO: ${proNumber}` : ""
+        }).`;
+
+        if (!tracker) {
+          tracker = new Shipment({
+            order: order._id,
+            division: divisionId,
+            shipStationLabelId: freightShipmentId,
+            currentStatus: "Label Purchased",
+            isShipmentCreated: true,
+            isLabelPurchased: true,
+            statusHistory: [{ status: "Freight Booked", notes: historyNote }],
+          });
+        } else {
+          tracker.isShipmentCreated = true;
+          tracker.isLabelPurchased = true;
+          tracker.currentStatus = "Label Purchased";
+          if (freightShipmentId) tracker.shipStationLabelId = freightShipmentId;
+          tracker.statusHistory.push({
+            status: "Freight Booked",
+            notes: historyNote,
+          });
+        }
+        await tracker.save();
+        lastBatchSyncAt = 0;
+      }
+    }
+
+    res.status(201).json({
+      status: "success",
+      message: "Freight shipment booked successfully.",
+      data: {
+        freightShipment: bookedShipment,
+        ...(updatedOrder ? { order: updatedOrder } : {}),
+      },
+    });
+  } catch (error) {
+    return next(
+      new AppError(`ShipStation Freight Booking Error: ${error.message}`, 502),
+    );
+  }
+});
+
+export const fetchFreightShipments = catchAsync(async (req, res, next) => {
+  const { force, ...queryParams } = req.query || {};
+  try {
+    const response = await listFreightShipments(queryParams, {
+      force: force === "true",
+    });
+    const freightShipments =
+      response?.freight_shipments || response?.shipments || [];
+
+    res.status(200).json({
+      status: "success",
+      results: Array.isArray(freightShipments) ? freightShipments.length : 0,
+      data: response,
+    });
+  } catch (error) {
+    return next(
+      new AppError(`ShipStation Freight List Error: ${error.message}`, 502),
+    );
+  }
+});
+
+export const fetchFreightShipmentById = catchAsync(async (req, res, next) => {
+  const { freightShipmentId } = req.params;
+  if (!freightShipmentId) {
+    return next(new AppError("Freight shipment ID is required.", 400));
+  }
+
+  try {
+    const freightShipment = await getFreightShipmentById(freightShipmentId);
+    res.status(200).json({
+      status: "success",
+      data: { freightShipment },
+    });
+  } catch (error) {
+    return next(
+      new AppError(`ShipStation Freight Lookup Error: ${error.message}`, 502),
+    );
+  }
+});
+
+export const cancelOrderFreightShipment = catchAsync(async (req, res, next) => {
+  const { freightShipmentId } = req.params;
+  const orderId = req.body?.orderId || req.query?.orderId || null;
+
+  if (!freightShipmentId) {
+    return next(new AppError("Freight shipment ID is required.", 400));
+  }
+
+  try {
+    const result = await cancelFreightShipment(freightShipmentId);
+
+    const linkedOrder = orderId
+      ? await Order.findById(orderId)
+      : await Order.findOne({
+          $or: [
+            { "shipstationDetails.labelId": freightShipmentId },
+            { "shipstationDetails.orderId": freightShipmentId },
+          ],
+        });
+
+    if (
+      linkedOrder &&
+      !["Delivered", "Billed", "Cancelled"].includes(linkedOrder.status)
+    ) {
+      linkedOrder.status = "Pending";
+      linkedOrder.shippedAt = null;
+      linkedOrder.shippingDetails.trackingNumber = "";
+      linkedOrder.shippingDetails.shippingCost = 0;
+      linkedOrder.shipstationDetails.labelId = null;
+      linkedOrder.shipstationDetails.orderStatus = "cancelled";
+      await linkedOrder.save();
+
+      const tracker = await Shipment.findOne({ order: linkedOrder._id });
+      if (tracker) {
+        tracker.isLabelPurchased = false;
+        tracker.currentStatus = "Freight Cancelled";
+        tracker.shipStationLabelId = "";
+        tracker.statusHistory.push({
+          status: "Freight Cancelled",
+          notes: `LTL Freight shipment ${freightShipmentId} was cancelled in ShipStation.`,
+        });
+        await tracker.save();
+      }
+      lastBatchSyncAt = 0;
+    }
+
+    res.status(200).json({
+      status: "success",
+      message: "Freight shipment cancelled successfully.",
+      data: {
+        result,
+        ...(linkedOrder ? { order: linkedOrder } : {}),
+      },
+    });
+  } catch (error) {
+    return next(
+      new AppError(`ShipStation Freight Cancel Error: ${error.message}`, 502),
+    );
+  }
+});
+
+export const fetchFreightShipmentDocuments = catchAsync(
+  async (req, res, next) => {
+    const { freightShipmentId } = req.params;
+    if (!freightShipmentId) {
+      return next(new AppError("Freight shipment ID is required.", 400));
+    }
+
+    try {
+      const response = await listFreightShipmentDocuments(
+        freightShipmentId,
+        req.query,
+      );
+      const documents = response?.documents || [];
+
+      res.status(200).json({
+        status: "success",
+        results: Array.isArray(documents) ? documents.length : 0,
+        data: response,
+      });
+    } catch (error) {
+      return next(
+        new AppError(
+          `ShipStation Freight Documents Error: ${error.message}`,
+          502,
+        ),
+      );
+    }
+  },
+);
+
+export const fetchFreightShipmentTracking = catchAsync(
+  async (req, res, next) => {
+    const { freightShipmentId } = req.params;
+    if (!freightShipmentId) {
+      return next(new AppError("Freight shipment ID is required.", 400));
+    }
+
+    try {
+      const tracking = await getFreightShipmentTracking(freightShipmentId);
+      res.status(200).json({
+        status: "success",
+        data: { tracking },
+      });
+    } catch (error) {
+      return next(
+        new AppError(
+          `ShipStation Freight Tracking Error: ${error.message}`,
+          502,
+        ),
+      );
+    }
+  },
+);
+
+export const fetchFreightTrackingByNumber = catchAsync(
+  async (req, res, next) => {
+    const {
+      freight_provider_account_id,
+      freightProviderAccountId,
+      tracking_number,
+      trackingNumber,
+      carrier_code,
+      carrierCode,
+      scac,
+      ...rest
+    } = req.query || {};
+
+    const resolvedAccountId = formatShipStationId(
+      freight_provider_account_id || freightProviderAccountId || "",
+    );
+    const resolvedTracking = String(
+      tracking_number || trackingNumber || "",
+    ).trim();
+    const resolvedScac = String(
+      scac || carrier_code || carrierCode || "",
+    ).trim();
+
+    if (!resolvedAccountId || !resolvedTracking) {
+      return next(
+        new AppError(
+          "freight_provider_account_id and tracking_number query parameters are required.",
+          400,
+        ),
+      );
+    }
+
+    const params = {
+      ...rest,
+      freight_provider_account_id: resolvedAccountId,
+      tracking_number: resolvedTracking,
+      ...(resolvedScac ? { scac: resolvedScac } : {}),
+    };
+
+    try {
+      const tracking = await getFreightTrackingByNumber(params);
+      res.status(200).json({
+        status: "success",
+        data: { tracking },
+      });
+    } catch (error) {
+      return next(
+        new AppError(
+          `ShipStation Freight Tracking Lookup Error: ${error.message}`,
+          502,
+        ),
+      );
+    }
+  },
+);
 
 export const fetchShipmentById = catchAsync(async (req, res, next) => {
   const { shipmentId } = req.params;
@@ -3279,8 +4329,6 @@ export const fetchShipmentsByStore = catchAsync(async (req, res, next) => {
   }
 });
 
-
-
 // =====================================================================
 // SPLIT SHIPMENT (SHIPSTATION V2 + COBRA ORDER SPLIT)
 // POST /api/v1/shipstation/shipments/:orderId/split
@@ -3454,7 +4502,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
     return next(new AppError("Order ID or Shipment ID is required.", 400));
   }
 
-  // Accept either `{ shipments: [{ items: [...] }, ...] }` or single-split `{ items: [...] }`
   const rawShipmentsInput = Array.isArray(req.body?.shipments)
     ? req.body.shipments
     : Array.isArray(req.body?.items)
@@ -3472,11 +4519,13 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
 
   if (rawShipmentsInput.length > 100) {
     return next(
-      new AppError("Cannot create more than 100 split shipments in a single request.", 400),
+      new AppError(
+        "Cannot create more than 100 split shipments in a single request.",
+        400,
+      ),
     );
   }
 
-  // Lookup order by Mongo ObjectId or ShipStation shipment_id
   const isObjectId = /^[0-9a-fA-F]{24}$/.test(String(orderId));
   const orderQuery = isObjectId
     ? { $or: [{ _id: orderId }, { "shipstationDetails.orderId": orderId }] }
@@ -3524,7 +4573,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
     );
   }
 
-  // Track COBRA item pool by normalized SKU to validate and build exact remaining/moved line items
   const cobraItemPool = new Map();
   parentItems.forEach((item) => {
     const key = String(item.sku || "").trim().toLowerCase();
@@ -3550,10 +4598,7 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
   let ssSplitPayload = null;
   let ssSplitResponse = null;
 
-  // =====================================================================
-  // 1. VALIDATE & BUILD SHIPSTATION SPLIT PAYLOAD (IF LINKED TO SHIPSTATION)
-  // =====================================================================
-  const splitTargetCobraItems = []; // Array<Array<OrderItem>> parallel to rawShipmentsInput
+  const splitTargetCobraItems = [];
 
   if (existingShipmentId) {
     try {
@@ -3608,7 +4653,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
       );
     }
 
-    // Mutable remaining availability per ShipStation item_id
     const ssItemById = new Map();
     const ssItemsBySku = new Map();
 
@@ -3660,7 +4704,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
         );
       }
 
-      // Deduplicate/aggregate by item_id within a single new shipment (ShipStation requirement)
       const targetSsQtyByItemId = new Map();
       const targetCobraQtyBySku = new Map();
 
@@ -3767,7 +4810,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
         ),
       });
 
-      // Build corresponding COBRA line items for this child order
       const childOrderItems = [];
       for (const [skuKey, movedQty] of targetCobraQtyBySku.entries()) {
         const poolEntry = cobraItemPool.get(skuKey);
@@ -3817,9 +4859,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
       );
     }
   } else {
-    // =====================================================================
-    // 1B. COBRA-ONLY SPLIT (ORDER NOT YET PUSHED TO SHIPSTATION)
-    // =====================================================================
     let totalMovedUnits = 0;
 
     for (let sIdx = 0; sIdx < rawShipmentsInput.length; sIdx += 1) {
@@ -3890,9 +4929,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
     }
   }
 
-  // =====================================================================
-  // 2. PRELOAD CUSTOMER INVENTORY & PROCESSING CONFIG FOR RECALCULATION
-  // =====================================================================
   const customerId = parentOrder.customer?._id || parentOrder.customer;
   const divisionId = parentOrder.division?._id || parentOrder.division;
 
@@ -3916,7 +4952,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
   const parentPkgCode =
     parentOrder.shippingDetails?.packages?.[0]?.packageCode || "package";
 
-  // Fetch refreshed live ShipStation shipments for parent + new_shipment_ids
   const newSsIds = Array.isArray(ssSplitResponse?.new_shipment_ids)
     ? ssSplitResponse.new_shipment_ids
     : [];
@@ -3928,9 +4963,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
     ...newSsIds.map((newId) => getShipmentById(newId).catch(() => null)),
   ]);
 
-  // =====================================================================
-  // 3. UPDATE ORIGINAL PARENT COBRA ORDER WITH REMAINING ITEMS
-  // =====================================================================
   const remainingParentItems = Array.from(cobraItemPool.values())
     .filter((entry) => entry.availableQty > 0)
     .map((entry) => ({
@@ -3976,13 +5008,12 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
   parentOrder.subtotal = parentSubtotal;
   parentOrder.processingFees = parentProcessingFees;
   parentOrder.totalAmount = parentTotalAmount;
-  parentOrder.shippingDetails.shippingCost = 0; // Reset stale pre-split rate
+  parentOrder.shippingDetails.shippingCost = 0;
   parentOrder.shippingDetails.totalBoxes = parentPkgMetrics.packages.length;
   parentOrder.shippingDetails.totalWeightOunces = parentPkgMetrics.totalWeightOunces;
   parentOrder.shippingDetails.manuallyAdjustedWeightOunces = 0;
   parentOrder.shippingDetails.packages = parentPkgMetrics.packages;
 
-  // If TD-1200 backorder item was moved off the parent, release parent from Backorder -> New
   if (
     parentOrder.orderSource === "WOOCOMMERCE" &&
     parentOrder.status === "Backorder" &&
@@ -4003,9 +5034,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
 
   await parentOrder.save();
 
-  // =====================================================================
-  // 4. CREATE NEW CHILD COBRA ORDERS FOR EACH SPLIT SHIPMENT
-  // =====================================================================
   const createdChildOrders = [];
   const supportsBackorder = orderSchemaSupportsBackorder();
   const baseLegacy = String(parentOrder.legacyNumber || "")
@@ -4098,7 +5126,7 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
         serviceCode: parentOrder.shippingDetails?.serviceCode || "",
         shipStationId: parentOrder.shippingDetails?.shipStationId || "",
         trackingNumber: "",
-        shippingCost: 0, // Must re-rate after split
+        shippingCost: 0,
         cartoons: 0,
         pallets: 0,
         totalBoxes: childPkgMetrics.packages.length,
@@ -4133,7 +5161,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
 
     await childOrderDoc.save();
 
-    // Ensure division tag is attached to the new ShipStation shipment
     let appliedDivisionTag = null;
     if (newSsId) {
       try {
@@ -4150,7 +5177,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
       }
     }
 
-    // Create Shipment tracker record for the new child order
     try {
       await Shipment.create({
         order: childOrderDoc._id,
@@ -4177,7 +5203,6 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
     createdChildOrders.push(childOrderDoc);
   }
 
-  // Record split event on parent Shipment tracker
   try {
     const childRefs = createdChildOrders.map((c) => c.orderNumber).join(", ");
     const parentTracker = await Shipment.findOne({ order: parentOrder._id });

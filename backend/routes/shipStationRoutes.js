@@ -18,6 +18,17 @@ import {
   fetchRatesWithShipmentId,
   fetchRateShoppers,
   fetchFreightProviders,
+  connectFreightProvider,
+  updateFreightProviderCredentials,
+  disconnectFreightProvider,
+  fetchFreightQuotes,
+  bookOrderFreightShipment,
+  fetchFreightShipments,
+  fetchFreightShipmentById,
+  cancelOrderFreightShipment,
+  fetchFreightShipmentDocuments,
+  fetchFreightShipmentTracking,
+  fetchFreightTrackingByNumber,
   splitOrderShipment,
 } from '../controllers/shipStationController.js';
 import {
@@ -64,7 +75,49 @@ router.post('/stores/:storeId/import-all', importAllStoreShipments);
 router.route('/carriers').get(fetchCarriers);
 router.route('/carriers/:carrierId/packages').get(fetchCarrierPackages);
 router.route('/rate-shoppers').get(fetchRateShoppers);
-router.route('/freight-providers').get(fetchFreightProviders);
+router.route('/freight-providers').get(fetchFreightProviders); // Legacy alias
+
+// --- V2 Freight (LTL) Provider Accounts, Quotes, Shipments, Documents & Tracking ---
+router
+  .route('/freight/provider-accounts')
+  .get(fetchFreightProviders)
+  .post(restrictTo('admin', 'super_admin'), connectFreightProvider);
+
+router.put(
+  '/freight/provider-accounts/:accountId/credentials',
+  restrictTo('admin', 'super_admin'),
+  updateFreightProviderCredentials,
+);
+router.delete(
+  '/freight/provider-accounts/:accountId',
+  restrictTo('admin', 'super_admin'),
+  disconnectFreightProvider,
+);
+
+router.post('/freight/quotes', fetchFreightQuotes);
+router.get('/freight/tracking', fetchFreightTrackingByNumber);
+
+router
+  .route('/freight/shipments')
+  .get(fetchFreightShipments)
+  .post(restrictTo('admin', 'super_admin', 'staff'), bookOrderFreightShipment);
+
+router
+  .route('/freight/shipments/:freightShipmentId')
+  .get(fetchFreightShipmentById)
+  .delete(
+    restrictTo('admin', 'super_admin', 'staff'),
+    cancelOrderFreightShipment,
+  );
+
+router.get(
+  '/freight/shipments/:freightShipmentId/documents',
+  fetchFreightShipmentDocuments,
+);
+router.get(
+  '/freight/shipments/:freightShipmentId/tracking',
+  fetchFreightShipmentTracking,
+);
 
 // --- Rate Fetching ---
 router.post('/rates/live', fetchLiveRates);
@@ -78,7 +131,6 @@ router.post(
   restrictTo('admin', 'super_admin', 'staff'),
   importSingleShipStationShipment,
 );
-
 
 // --- Shipment Splitting ---
 router.post('/shipments/:orderId/split', splitOrderShipment);

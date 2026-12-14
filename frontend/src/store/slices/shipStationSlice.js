@@ -21,6 +21,23 @@ const serializeParams = (params = {}) => {
   return JSON.stringify(entries);
 };
 
+const getFreightAccountId = (acct) =>
+  String(
+    acct?.freight_provider_account_id ||
+      acct?.freightProviderAccountId ||
+      acct?.id ||
+      '',
+  );
+
+const getFreightShipmentId = (sh) =>
+  String(
+    sh?.freight_shipment_id ||
+      sh?.freightShipmentId ||
+      sh?.shipment_id ||
+      sh?.id ||
+      '',
+  );
+
 // ==========================================
 // ASYNC THUNKS — METADATA & LOOKUPS
 // ==========================================
@@ -200,11 +217,18 @@ export const fetchShipStationRateShoppers = createAsyncThunk(
   },
 );
 
+// ==========================================
+// ASYNC THUNKS — V2 FREIGHT (LTL)
+// ==========================================
+
 export const fetchShipStationFreightProviders = createAsyncThunk(
   'shipstation/fetchFreightProviders',
-  async (_, { rejectWithValue }) => {
+  async (arg = {}, { rejectWithValue }) => {
     try {
-      const response = await api.get('/shipstation/freight-providers');
+      const response = await api.get(
+        '/shipstation/freight/provider-accounts',
+        arg?.forceRefresh ? { params: { force: 'true' } } : undefined,
+      );
       return response.data?.data?.providers || [];
     } catch (error) {
       return rejectWithValue(
@@ -212,7 +236,264 @@ export const fetchShipStationFreightProviders = createAsyncThunk(
       );
     }
   },
+  {
+    condition: (arg, { getState }) => {
+      if (arg?.forceRefresh) return true;
+      const ss = getState().shipstation;
+      if (ss?.freightProvidersStatus === 'loading') return false;
+      if (
+        ss?.freightProviders?.length > 0 &&
+        ss?.freightProvidersFetchedAt &&
+        Date.now() - ss.freightProvidersFetchedAt < METADATA_TTL_MS
+      ) {
+        return false;
+      }
+      return true;
+    },
+  },
 );
+
+export const connectShipStationFreightProvider = createAsyncThunk(
+  'shipstation/connectFreightProvider',
+  async (payload, { rejectWithValue }) => {
+    try {
+      const response = await api.post(
+        '/shipstation/freight/provider-accounts',
+        payload,
+      );
+      return response.data?.data?.providerAccount || null;
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to connect freight provider account'),
+      );
+    }
+  },
+);
+
+export const updateShipStationFreightProviderCredentials = createAsyncThunk(
+  'shipstation/updateFreightProviderCredentials',
+  async ({ accountId, credentials }, { rejectWithValue }) => {
+    try {
+      if (!accountId) {
+        return rejectWithValue('Freight provider account ID is required.');
+      }
+      const response = await api.put(
+        `/shipstation/freight/provider-accounts/${encodeURIComponent(accountId)}/credentials`,
+        credentials,
+      );
+      return {
+        accountId: String(accountId),
+        providerAccount: response.data?.data?.providerAccount || null,
+      };
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to update freight provider credentials'),
+      );
+    }
+  },
+);
+
+export const disconnectShipStationFreightProvider = createAsyncThunk(
+  'shipstation/disconnectFreightProvider',
+  async (accountId, { rejectWithValue }) => {
+    try {
+      if (!accountId) {
+        return rejectWithValue('Freight provider account ID is required.');
+      }
+      await api.delete(
+        `/shipstation/freight/provider-accounts/${encodeURIComponent(accountId)}`,
+      );
+      return String(accountId);
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to disconnect freight provider account'),
+      );
+    }
+  },
+);
+
+export const fetchShipStationFreightQuotes = createAsyncThunk(
+  'shipstation/fetchFreightQuotes',
+  async (quotePayload, { rejectWithValue }) => {
+    try {
+      const response = await api.post('/shipstation/freight/quotes', quotePayload);
+      return response.data?.data || {};
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to fetch freight quotes'),
+      );
+    }
+  },
+);
+
+export const bookShipStationFreightShipment = createAsyncThunk(
+  'shipstation/bookFreightShipment',
+  async (bookingPayload, { rejectWithValue }) => {
+    try {
+      const response = await api.post(
+        '/shipstation/freight/shipments',
+        bookingPayload,
+      );
+      return response.data?.data || {};
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to book freight shipment'),
+      );
+    }
+  },
+);
+
+export const fetchShipStationFreightShipments = createAsyncThunk(
+  'shipstation/fetchFreightShipments',
+  async (arg = {}, { rejectWithValue }) => {
+    try {
+      const { forceRefresh = false, ...params } = arg || {};
+      const requestParams = forceRefresh ? { ...params, force: 'true' } : params;
+      const response = await api.get('/shipstation/freight/shipments', {
+        params: requestParams,
+      });
+      return response.data?.data || {};
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to fetch freight shipments'),
+      );
+    }
+  },
+);
+
+export const fetchShipStationFreightShipmentById = createAsyncThunk(
+  'shipstation/fetchFreightShipmentById',
+  async (arg, { getState, rejectWithValue }) => {
+    try {
+      const freightShipmentId =
+        typeof arg === 'string' ? arg : arg?.freightShipmentId;
+      const forceRefresh =
+        typeof arg === 'object' ? Boolean(arg?.forceRefresh) : false;
+
+      if (!freightShipmentId) {
+        return rejectWithValue('Freight shipment ID is required.');
+      }
+
+      const cached =
+        getState().shipstation?.freightShipmentsById?.[freightShipmentId];
+      if (!forceRefresh && cached) {
+        return { freightShipmentId, freightShipment: cached, fromCache: true };
+      }
+
+      const response = await api.get(
+        `/shipstation/freight/shipments/${encodeURIComponent(freightShipmentId)}`,
+      );
+      const freightShipment = response.data?.data?.freightShipment || null;
+      return { freightShipmentId, freightShipment, fromCache: false };
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to fetch freight shipment details'),
+      );
+    }
+  },
+);
+
+export const cancelShipStationFreightShipment = createAsyncThunk(
+  'shipstation/cancelFreightShipment',
+  async (arg, { rejectWithValue }) => {
+    try {
+      const isPrimitive = typeof arg === 'string';
+      const freightShipmentId = isPrimitive ? arg : arg?.freightShipmentId;
+      const orderId = !isPrimitive ? arg?.orderId : undefined;
+
+      if (!freightShipmentId) {
+        return rejectWithValue('Freight shipment ID is required.');
+      }
+
+      const response = await api.delete(
+        `/shipstation/freight/shipments/${encodeURIComponent(freightShipmentId)}`,
+        orderId ? { params: { orderId } } : undefined,
+      );
+      return {
+        freightShipmentId: String(freightShipmentId),
+        ...(response.data?.data || {}),
+      };
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to cancel freight shipment'),
+      );
+    }
+  },
+);
+
+export const fetchShipStationFreightShipmentDocuments = createAsyncThunk(
+  'shipstation/fetchFreightShipmentDocuments',
+  async (arg, { rejectWithValue }) => {
+    try {
+      const isPrimitive = typeof arg === 'string';
+      const freightShipmentId = isPrimitive ? arg : arg?.freightShipmentId;
+      const params = !isPrimitive && arg?.params ? arg.params : {};
+
+      if (!freightShipmentId) {
+        return rejectWithValue('Freight shipment ID is required.');
+      }
+
+      const response = await api.get(
+        `/shipstation/freight/shipments/${encodeURIComponent(freightShipmentId)}/documents`,
+        { params },
+      );
+      const data = response.data?.data || {};
+      const documents = Array.isArray(data.documents) ? data.documents : [];
+      return { freightShipmentId: String(freightShipmentId), documents, raw: data };
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to fetch freight shipment documents'),
+      );
+    }
+  },
+);
+
+export const fetchShipStationFreightShipmentTracking = createAsyncThunk(
+  'shipstation/fetchFreightShipmentTracking',
+  async (freightShipmentId, { rejectWithValue }) => {
+    try {
+      if (!freightShipmentId) {
+        return rejectWithValue('Freight shipment ID is required.');
+      }
+      const response = await api.get(
+        `/shipstation/freight/shipments/${encodeURIComponent(freightShipmentId)}/tracking`,
+      );
+      return {
+        key: String(freightShipmentId),
+        tracking: response.data?.data?.tracking || null,
+      };
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to fetch freight shipment tracking'),
+      );
+    }
+  },
+);
+
+export const fetchShipStationFreightTrackingByNumber = createAsyncThunk(
+  'shipstation/fetchFreightTrackingByNumber',
+  async (params = {}, { rejectWithValue }) => {
+    try {
+      const response = await api.get('/shipstation/freight/tracking', {
+        params,
+      });
+      const trackingNumber =
+        params.tracking_number || params.trackingNumber || serializeParams(params);
+      return {
+        key: String(trackingNumber),
+        tracking: response.data?.data?.tracking || null,
+      };
+    } catch (error) {
+      return rejectWithValue(
+        extractError(error, 'Failed to fetch freight tracking by number'),
+      );
+    }
+  },
+);
+
+// ==========================================
+// ASYNC THUNKS — ORDER SYNC & SHIPMENT LOOKUP
+// ==========================================
 
 export const syncShipStationOrders = createAsyncThunk(
   'shipstation/syncOrders',
@@ -523,7 +804,18 @@ const initialState = {
   carriersFetchedAt: 0,
   packagesByCarrierId: {},
   rateShoppers: [],
+
+  // V2 Freight (LTL) State
   freightProviders: [],
+  freightProvidersFetchedAt: 0,
+  freightQuotes: [],
+  freightQuoteResponse: null,
+  freightShipments: [],
+  freightShipmentsById: {},
+  selectedFreightShipment: null,
+  freightDocumentsByShipmentId: {},
+  freightTrackingByKey: {},
+  selectedFreightTracking: null,
 
   shipmentsById: {},
   shipmentsByStoreId: {},
@@ -545,7 +837,16 @@ const initialState = {
   carriersStatus: 'idle',
   packagesStatus: 'idle',
   rateShoppersStatus: 'idle',
+
   freightProvidersStatus: 'idle',
+  freightProviderActionStatus: 'idle',
+  freightQuotesStatus: 'idle',
+  freightShipmentsStatus: 'idle',
+  freightShipmentDetailStatus: 'idle',
+  freightBookingStatus: 'idle',
+  freightDocumentsStatus: 'idle',
+  freightTrackingStatus: 'idle',
+
   shipmentStatus: 'idle',
   ratesStatus: 'idle',
   actionStatus: 'idle',
@@ -576,6 +877,24 @@ const shipStationSlice = createSlice({
     clearShipStationWebhooks: (state) => {
       state.webhooks = [];
       state.webhooksStatus = 'idle';
+    },
+    clearShipStationFreightQuotes: (state) => {
+      state.freightQuotes = [];
+      state.freightQuoteResponse = null;
+      state.freightQuotesStatus = 'idle';
+    },
+    clearSelectedFreightShipment: (state) => {
+      state.selectedFreightShipment = null;
+    },
+    clearShipStationFreightTracking: (state) => {
+      state.selectedFreightTracking = null;
+      state.freightTrackingStatus = 'idle';
+    },
+    invalidateShipStationFreightCache: (state) => {
+      state.freightProvidersFetchedAt = 0;
+      state.freightShipmentsById = {};
+      state.freightDocumentsByShipmentId = {};
+      state.freightTrackingByKey = {};
     },
     clearStoreShipments: (state, action) => {
       const storeId = action.payload ? String(action.payload) : null;
@@ -783,6 +1102,7 @@ const shipStationSlice = createSlice({
         state.error = action.payload;
       })
 
+      // --- V2 FREIGHT (LTL) REDUCERS ---
       .addCase(fetchShipStationFreightProviders.pending, (state) => {
         state.freightProvidersStatus = 'loading';
         state.error = null;
@@ -790,12 +1110,288 @@ const shipStationSlice = createSlice({
       .addCase(fetchShipStationFreightProviders.fulfilled, (state, action) => {
         state.freightProvidersStatus = 'succeeded';
         state.freightProviders = action.payload;
+        state.freightProvidersFetchedAt = Date.now();
       })
       .addCase(fetchShipStationFreightProviders.rejected, (state, action) => {
         state.freightProvidersStatus = 'failed';
         state.error = action.payload;
       })
 
+      .addCase(connectShipStationFreightProvider.pending, (state) => {
+        state.freightProviderActionStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(connectShipStationFreightProvider.fulfilled, (state, action) => {
+        state.freightProviderActionStatus = 'succeeded';
+        const created = action.payload;
+        if (created) {
+          const createdId = getFreightAccountId(created);
+          const idx = createdId
+            ? state.freightProviders.findIndex(
+                (p) => getFreightAccountId(p) === createdId,
+              )
+            : -1;
+          if (idx >= 0) {
+            state.freightProviders[idx] = created;
+          } else {
+            state.freightProviders.push(created);
+          }
+        }
+        state.freightProvidersFetchedAt = 0;
+      })
+      .addCase(connectShipStationFreightProvider.rejected, (state, action) => {
+        state.freightProviderActionStatus = 'failed';
+        state.error = action.payload;
+      })
+
+      .addCase(updateShipStationFreightProviderCredentials.pending, (state) => {
+        state.freightProviderActionStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(
+        updateShipStationFreightProviderCredentials.fulfilled,
+        (state, action) => {
+          state.freightProviderActionStatus = 'succeeded';
+          const { accountId, providerAccount } = action.payload || {};
+          if (providerAccount) {
+            const targetId = getFreightAccountId(providerAccount) || accountId;
+            const idx = state.freightProviders.findIndex(
+              (p) => getFreightAccountId(p) === targetId,
+            );
+            if (idx >= 0) {
+              state.freightProviders[idx] = {
+                ...state.freightProviders[idx],
+                ...providerAccount,
+              };
+            }
+          }
+          state.freightProvidersFetchedAt = 0;
+        },
+      )
+      .addCase(
+        updateShipStationFreightProviderCredentials.rejected,
+        (state, action) => {
+          state.freightProviderActionStatus = 'failed';
+          state.error = action.payload;
+        },
+      )
+
+      .addCase(disconnectShipStationFreightProvider.pending, (state) => {
+        state.freightProviderActionStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(
+        disconnectShipStationFreightProvider.fulfilled,
+        (state, action) => {
+          state.freightProviderActionStatus = 'succeeded';
+          const removedId = String(action.payload);
+          state.freightProviders = state.freightProviders.filter(
+            (p) => getFreightAccountId(p) !== removedId,
+          );
+          state.freightProvidersFetchedAt = 0;
+        },
+      )
+      .addCase(
+        disconnectShipStationFreightProvider.rejected,
+        (state, action) => {
+          state.freightProviderActionStatus = 'failed';
+          state.error = action.payload;
+        },
+      )
+
+      .addCase(fetchShipStationFreightQuotes.pending, (state) => {
+        state.freightQuotesStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(fetchShipStationFreightQuotes.fulfilled, (state, action) => {
+        state.freightQuotesStatus = 'succeeded';
+        const data = action.payload || {};
+        state.freightQuoteResponse = data;
+        state.freightQuotes =
+          data.quotes || data.offers || data.rates || [];
+      })
+      .addCase(fetchShipStationFreightQuotes.rejected, (state, action) => {
+        state.freightQuotesStatus = 'failed';
+        state.error = action.payload;
+      })
+
+      .addCase(bookShipStationFreightShipment.pending, (state) => {
+        state.freightBookingStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(bookShipStationFreightShipment.fulfilled, (state, action) => {
+        state.freightBookingStatus = 'succeeded';
+        const booked = action.payload?.freightShipment || null;
+        if (booked) {
+          const id = getFreightShipmentId(booked);
+          state.selectedFreightShipment = booked;
+          if (id) {
+            state.freightShipmentsById[id] = booked;
+            const idx = state.freightShipments.findIndex(
+              (s) => getFreightShipmentId(s) === id,
+            );
+            if (idx >= 0) {
+              state.freightShipments[idx] = booked;
+            } else {
+              state.freightShipments.unshift(booked);
+            }
+          }
+        }
+        state.lastOrderSyncAt = 0;
+      })
+      .addCase(bookShipStationFreightShipment.rejected, (state, action) => {
+        state.freightBookingStatus = 'failed';
+        state.error = action.payload;
+      })
+
+      .addCase(fetchShipStationFreightShipments.pending, (state) => {
+        state.freightShipmentsStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(fetchShipStationFreightShipments.fulfilled, (state, action) => {
+        state.freightShipmentsStatus = 'succeeded';
+        const data = action.payload || {};
+        const list = Array.isArray(data.freight_shipments)
+          ? data.freight_shipments
+          : Array.isArray(data.shipments)
+            ? data.shipments
+            : [];
+        state.freightShipments = list;
+        list.forEach((s) => {
+          const id = getFreightShipmentId(s);
+          if (id) state.freightShipmentsById[id] = s;
+        });
+      })
+      .addCase(fetchShipStationFreightShipments.rejected, (state, action) => {
+        state.freightShipmentsStatus = 'failed';
+        state.error = action.payload;
+      })
+
+      .addCase(fetchShipStationFreightShipmentById.pending, (state, action) => {
+        const arg = action.meta.arg;
+        const id = typeof arg === 'string' ? arg : arg?.freightShipmentId;
+        const forceRefresh =
+          typeof arg === 'object' && Boolean(arg?.forceRefresh);
+        if (forceRefresh || !state.freightShipmentsById[id]) {
+          state.freightShipmentDetailStatus = 'loading';
+        }
+        state.error = null;
+      })
+      .addCase(
+        fetchShipStationFreightShipmentById.fulfilled,
+        (state, action) => {
+          state.freightShipmentDetailStatus = 'succeeded';
+          const { freightShipmentId, freightShipment } = action.payload;
+          state.selectedFreightShipment = freightShipment;
+          if (freightShipmentId && freightShipment) {
+            state.freightShipmentsById[freightShipmentId] = freightShipment;
+          }
+        },
+      )
+      .addCase(
+        fetchShipStationFreightShipmentById.rejected,
+        (state, action) => {
+          state.freightShipmentDetailStatus = 'failed';
+          state.error = action.payload;
+        },
+      )
+
+      .addCase(cancelShipStationFreightShipment.pending, (state) => {
+        state.freightBookingStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(cancelShipStationFreightShipment.fulfilled, (state, action) => {
+        state.freightBookingStatus = 'succeeded';
+        const cancelledId = String(action.payload?.freightShipmentId || '');
+        if (cancelledId) {
+          delete state.freightShipmentsById[cancelledId];
+          state.freightShipments = state.freightShipments.map((s) =>
+            getFreightShipmentId(s) === cancelledId
+              ? { ...s, status: 'cancelled' }
+              : s,
+          );
+          if (
+            state.selectedFreightShipment &&
+            getFreightShipmentId(state.selectedFreightShipment) === cancelledId
+          ) {
+            state.selectedFreightShipment = {
+              ...state.selectedFreightShipment,
+              status: 'cancelled',
+            };
+          }
+        }
+        state.lastOrderSyncAt = 0;
+      })
+      .addCase(cancelShipStationFreightShipment.rejected, (state, action) => {
+        state.freightBookingStatus = 'failed';
+        state.error = action.payload;
+      })
+
+      .addCase(fetchShipStationFreightShipmentDocuments.pending, (state) => {
+        state.freightDocumentsStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(
+        fetchShipStationFreightShipmentDocuments.fulfilled,
+        (state, action) => {
+          state.freightDocumentsStatus = 'succeeded';
+          const { freightShipmentId, documents } = action.payload;
+          if (freightShipmentId) {
+            state.freightDocumentsByShipmentId[freightShipmentId] = documents;
+          }
+        },
+      )
+      .addCase(
+        fetchShipStationFreightShipmentDocuments.rejected,
+        (state, action) => {
+          state.freightDocumentsStatus = 'failed';
+          state.error = action.payload;
+        },
+      )
+
+      .addCase(fetchShipStationFreightShipmentTracking.pending, (state) => {
+        state.freightTrackingStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(
+        fetchShipStationFreightShipmentTracking.fulfilled,
+        (state, action) => {
+          state.freightTrackingStatus = 'succeeded';
+          const { key, tracking } = action.payload;
+          state.selectedFreightTracking = tracking;
+          if (key) state.freightTrackingByKey[key] = tracking;
+        },
+      )
+      .addCase(
+        fetchShipStationFreightShipmentTracking.rejected,
+        (state, action) => {
+          state.freightTrackingStatus = 'failed';
+          state.error = action.payload;
+        },
+      )
+
+      .addCase(fetchShipStationFreightTrackingByNumber.pending, (state) => {
+        state.freightTrackingStatus = 'loading';
+        state.error = null;
+      })
+      .addCase(
+        fetchShipStationFreightTrackingByNumber.fulfilled,
+        (state, action) => {
+          state.freightTrackingStatus = 'succeeded';
+          const { key, tracking } = action.payload;
+          state.selectedFreightTracking = tracking;
+          if (key) state.freightTrackingByKey[key] = tracking;
+        },
+      )
+      .addCase(
+        fetchShipStationFreightTrackingByNumber.rejected,
+        (state, action) => {
+          state.freightTrackingStatus = 'failed';
+          state.error = action.payload;
+        },
+      )
+
+      // --- PARCEL SHIPMENTS, RATES & LABELS ---
       .addCase(fetchShipStationShipmentById.pending, (state, action) => {
         const arg = action.meta.arg;
         const shipmentId = typeof arg === 'string' ? arg : arg?.shipmentId;
@@ -988,6 +1584,10 @@ export const {
   clearShipStationRates,
   clearLastLabel,
   clearShipStationWebhooks,
+  clearShipStationFreightQuotes,
+  clearSelectedFreightShipment,
+  clearShipStationFreightTracking,
+  invalidateShipStationFreightCache,
   clearStoreShipments,
   invalidateShipStationShipmentCache,
   invalidateShipStationStoreShipmentsCache,
