@@ -37,12 +37,19 @@ export const generateNetSuitePickPackPdf = ({
   const itemMap = {};
   items.forEach((item) => {
     if (!itemMap[item.sku]) {
-      const invItem = inventoryData.find(
-        (inv) =>
-          String(inv.division) === GATEWAY_DIVISION_ID &&
-          String(inv.corporateSku || "").toLowerCase() ===
-            String(item.sku).toLowerCase(),
-      );
+      const targetSku = String(item.sku || "").trim().toLowerCase();
+      const targetCorp = String(item.corporateSku || "").trim().toLowerCase();
+
+      const invItem = inventoryData.find((inv) => {
+        const invDivId = String(inv.division?._id || inv.division || "");
+        if (invDivId !== GATEWAY_DIVISION_ID) return false;
+        const invSku = String(inv.sku || "").trim().toLowerCase();
+        const invCorp = String(inv.corporateSku || "").trim().toLowerCase();
+        return (
+          (targetSku && (invSku === targetSku || invCorp === targetSku)) ||
+          (targetCorp && invCorp === targetCorp)
+        );
+      });
 
       let locationStr = "";
       if (

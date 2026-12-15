@@ -1,7 +1,98 @@
 import netSuiteService from "../services/netSuiteService.js";
 import NetSuiteOrder from "../models/NetSuiteOrder.js";
 
-// --- HELPERS: NetSuite Item Fulfillment Package Sublists ---
+// --- HELPERS: Order Resolution & Package Sublists ---
+const normalizeRecordType = (rawType = "") => {
+  const t = String(rawType).trim().toLowerCase();
+  if (t === "salesorder" || t === "salesord") return "salesOrder";
+  if (t === "transferorder" || t === "trnfrord") return "transferOrder";
+  return null;
+};
+
+// Resolves a Sales Order or Transfer Order by numeric NetSuite internal ID OR tranId (e.g. SO12345 / TO12345)
+const resolveOrderRecord = async (rawIdentifier, forceRefresh = false) => {
+  const identifier = String(rawIdentifier || "").trim();
+  if (!identifier) {
+    const err = new Error("Order ID or tranId is required.");
+    err.status = 400;
+    throw err;
+  }
+
+  const isNumericId = /^\d+$/.test(identifier);
+  const safeTranId = identifier.replace(/'/g, "''").toLowerCase();
+
+  const sql = isNumericId
+    ? `SELECT id, tranid, recordtype, BUILTIN.DF(shipmethod) AS shipmethod_name FROM transaction WHERE id = ${parseInt(identifier, 10)}`
+    : `SELECT id, tranid, recordtype, BUILTIN.DF(shipmethod) AS shipmethod_name FROM transaction WHERE recordtype IN ('salesorder', 'transferorder') AND LOWER(tranid) = '${safeTranId}'`;
+
+  const suiteQlData = await netSuiteService.querySuiteQL(sql, 1, 0, forceRefresh);
+
+  if (!suiteQlData.items || suiteQlData.items.length === 0) {
+    const err = new Error(`Order '${identifier}' not found in NetSuite.`);
+    err.status = 404;
+    throw err;
+  }
+
+  const nsTxn = suiteQlData.items[0];
+  const restEndpointType = normalizeRecordType(nsTxn.recordtype);
+
+  if (!restEndpointType) {
+    const err = new Error(
+      `Record ${nsTxn.id} is of type '${nsTxn.recordtype}', not a Sales Order or Transfer Order.`,
+    );
+    err.status = 400;
+    throw err;
+  }
+
+  return {
+    netSuiteOrderId: String(nsTxn.id),
+    tranId: nsTxn.tranid,
+    restEndpointType,
+    shipMethodName: nsTxn.shipmethod_name || "",
+  };
+};
+
+const normalizeTrackingPackages = ({
+  trackingNumber,
+  trackingNumbers,
+  packages = [],
+  totalWeightOunces = 0,
+}) => {
+  const totalWeightLbs = Math.max(Number(totalWeightOunces || 0) / 16, 0.1);
+
+  if (Array.isArray(packages) && packages.some((p) => p.trackingNumber)) {
+    return packages
+      .filter((p) => p.trackingNumber && String(p.trackingNumber).trim())
+      .map((p, idx) => ({
+        trackingNumber: String(p.trackingNumber).trim(),
+        weightLbs: Number(
+          Math.max(
+            p.weightLbs || Number(p.weightInOunces || 0) / 16 || 0.1,
+            0.1,
+          ).toFixed(2),
+        ),
+        description: p.description || `Box ${idx + 1}`,
+      }));
+  }
+
+  const rawTrackingList = Array.isArray(trackingNumbers)
+    ? trackingNumbers
+    : String(trackingNumber || "")
+        .split(",")
+        .map((t) => t.trim());
+
+  const validTrackings = rawTrackingList.filter(Boolean);
+  const perBoxWeight = Number(
+    Math.max(totalWeightLbs / (validTrackings.length || 1), 0.1).toFixed(2),
+  );
+
+  return validTrackings.map((tn, idx) => ({
+    trackingNumber: String(tn).trim(),
+    weightLbs: perBoxWeight,
+    description: `Box ${idx + 1}`,
+  }));
+};
+
 const buildPackageSublist = (normalizedPackages, carrierSublist = "package") => {
   if (carrierSublist === "packageFedEx") {
     return {
@@ -39,7 +130,6 @@ const buildPackageSublist = (normalizedPackages, carrierSublist = "package") => 
     };
   }
 
-  // Standard / non-integrated shipping method (default)
   return {
     package: {
       items: normalizedPackages.map((pkg, idx) => ({
@@ -58,6 +148,10 @@ const detectCarrierSublist = (carrierHint = "") => {
   if (hint.includes("usps") || hint.includes("stamps")) return "packageUsps";
   return null;
 };
+
+// =====================================================================
+// BACKGROUND SYNC & METADATA
+// =====================================================================
 
 // GET /api/netsuite/sync/sales-orders
 export const syncAllOrdersBackground = async (req, res) => {
@@ -79,15 +173,12 @@ export const syncAllOrdersBackground = async (req, res) => {
   }
 };
 
-// --- BACKGROUND WORKER ---
 const runBackgroundSync = async (locationId, limit) => {
   let offset = 0;
   let hasMore = true;
   let totalSynced = 0;
 
-  console.log(
-    `[BACKGROUND] Starting SuiteQL sync for location ${locationId}...`,
-  );
+  console.log(`[BACKGROUND] Starting SuiteQL sync for location ${locationId}...`);
 
   const sql = `
       SELECT 
@@ -105,12 +196,7 @@ const runBackgroundSync = async (locationId, limit) => {
   `;
 
   while (hasMore) {
-    const response = await netSuiteService.querySuiteQL(
-      sql,
-      limit,
-      offset,
-      true,
-    );
+    const response = await netSuiteService.querySuiteQL(sql, limit, offset, true);
     const items = response.items || [];
 
     if (items.length === 0) {
@@ -125,10 +211,9 @@ const runBackgroundSync = async (locationId, limit) => {
           $set: {
             orderNumber: nsOrder.tranid || nsOrder.id,
             netSuiteId: String(nsOrder.id),
+            netSuiteRecordType: "salesOrder",
             totalAmount: Number(nsOrder.foreigntotal) || 0,
-            status: nsOrder.status_name || "New",
-            salesRepName: nsOrder.salesrep_name || null,
-            salesRepId: nsOrder.salesrep || null,
+            netSuiteRawStatus: nsOrder.status_name || "",
           },
         },
         upsert: true,
@@ -138,9 +223,7 @@ const runBackgroundSync = async (locationId, limit) => {
     if (bulkOps.length > 0) {
       const result = await NetSuiteOrder.bulkWrite(bulkOps);
       totalSynced += result.upsertedCount + result.modifiedCount;
-      console.log(
-        `[BACKGROUND] Saved batch. Total synced so far: ${totalSynced}`,
-      );
+      console.log(`[BACKGROUND] Saved batch. Total synced so far: ${totalSynced}`);
     }
 
     offset += limit;
@@ -149,16 +232,13 @@ const runBackgroundSync = async (locationId, limit) => {
     }
   }
 
-  console.log(
-    `[BACKGROUND] SYNC COMPLETE. Total records safely stored: ${totalSynced}`,
-  );
+  console.log(`[BACKGROUND] SYNC COMPLETE. Total records safely stored: ${totalSynced}`);
 };
 
-// --- SWAGGER METADATA ENDPOINT ---
 // GET /api/netsuite/metadata/:recordType
 export const getRecordMetadata = async (req, res) => {
   try {
-    const recordType = req.params.recordType; // e.g., "salesOrder"
+    const recordType = req.params.recordType;
     const forceRefresh = req.query.refresh === "true";
 
     const schema = await netSuiteService.fetchMetadataCatalog(
@@ -166,28 +246,21 @@ export const getRecordMetadata = async (req, res) => {
       forceRefresh,
     );
 
-    res.status(200).json({
-      success: true,
-      data: schema,
-    });
+    res.status(200).json({ success: true, data: schema });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message || error });
+    res.status(error.status || 500).json({ success: false, error: error.message || error });
   }
 };
 
-// --- DYNAMIC LOCATION FETCHER (REST API) ---
 // GET /api/netsuite/salesOrder/location/:locationId
 export const getSalesOrdersByLocation = async (req, res) => {
   try {
     const locationId = parseInt(req.params.locationId, 10);
-    if (isNaN(locationId))
-      return res
-        .status(400)
-        .json({ success: false, error: "Invalid Location ID." });
+    if (isNaN(locationId)) {
+      return res.status(400).json({ success: false, error: "Invalid Location ID." });
+    }
 
-    const limit = req.query.limit
-      ? Math.min(Number(req.query.limit), 1000)
-      : 50;
+    const limit = req.query.limit ? Math.min(Number(req.query.limit), 1000) : 50;
     const offset = req.query.offset ? Number(req.query.offset) : 0;
     const search = req.query.q ? req.query.q.trim() : "";
     const forceRefresh = req.query.refresh === "true";
@@ -198,14 +271,14 @@ export const getSalesOrdersByLocation = async (req, res) => {
     };
 
     const targetAddress = locationAddresses[locationId];
-    if (!targetAddress)
+    if (!targetAddress) {
       return res.status(400).json({
         success: false,
         error: `No address mapped for ID ${locationId}.`,
       });
+    }
 
     let q = `custbody_loc_header_address IS "${targetAddress}"`;
-
     if (search) {
       const safeSearch = search.replace(/"/g, '\\"');
       q += ` AND (tranId CONTAINING "${safeSearch}" OR memo CONTAINING "${safeSearch}")`;
@@ -226,35 +299,34 @@ export const getSalesOrdersByLocation = async (req, res) => {
       "salesRep",
       "custbody_loc_header_address",
     ].join(",");
-    const queryParams = { limit, offset, q, fields };
 
     const data = await netSuiteService.request(
       "GET",
       "salesOrder",
-      queryParams,
+      { limit, offset, q, fields },
       null,
       {},
       forceRefresh,
     );
     return res.status(200).json({ success: true, data });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message || error });
+    res.status(error.status || 500).json({ success: false, error: error.message || error });
   }
 };
+
+// =====================================================================
+// SALES ORDER & TRANSFER ORDER CRUD
+// =====================================================================
 
 // GET /api/netsuite/orders
 export const getAllOrders = async (req, res) => {
   try {
-    const limit = req.query.limit
-      ? Math.min(Number(req.query.limit), 1000)
-      : 50;
+    const limit = req.query.limit ? Math.min(Number(req.query.limit), 1000) : 50;
     const offset = req.query.offset ? Number(req.query.offset) : 0;
     const search = req.query.q ? req.query.q.trim() : "";
     const forceRefresh = req.query.refresh === "true";
+    const locationId = req.query.locationId ? parseInt(req.query.locationId, 10) : 586;
 
-    const locationId = 586;
-
-    // Fetch BOTH Sales Orders and Transfer Orders
     let whereClause = `t.recordtype IN ('salesorder', 'transferorder') AND tl.mainline = 'T' AND tl.location = ${locationId}`;
 
     if (search) {
@@ -297,30 +369,63 @@ export const getAllOrders = async (req, res) => {
       forceRefresh,
     );
 
-    const items = suiteQlData.items;
-
     return res.status(200).json({
       success: true,
       data: {
         ...suiteQlData,
-        items,
+        items: suiteQlData.items || [],
       },
     });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message || error });
+    res.status(error.status || 500).json({ success: false, error: error.message || error });
+  }
+};
+
+// POST /api/netsuite/orders
+export const createOrder = async (req, res) => {
+  try {
+    const { recordType, ...orderPayload } = req.body || {};
+    const restEndpointType = normalizeRecordType(recordType);
+
+    if (!restEndpointType) {
+      return res.status(400).json({
+        success: false,
+        error: "Valid 'recordType' is required ('salesOrder' or 'transferOrder').",
+      });
+    }
+
+    if (!orderPayload || Object.keys(orderPayload).length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: "Order payload cannot be empty.",
+      });
+    }
+
+    const created = await netSuiteService.request(
+      "POST",
+      restEndpointType,
+      {},
+      orderPayload,
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: `${restEndpointType} created successfully in NetSuite.`,
+      data: created,
+      __recordType: restEndpointType,
+    });
+  } catch (error) {
+    const statusCode = error.status || error.response?.status || 500;
+    return res.status(statusCode).json({
+      success: false,
+      error: error.response?.data || error.message || error,
+    });
   }
 };
 
 // GET /api/netsuite/orders/:id
 export const getOrderById = async (req, res) => {
   try {
-    const orderId = parseInt(req.params.id, 10);
-    if (isNaN(orderId)) {
-      return res
-        .status(400)
-        .json({ success: false, error: "Invalid Order ID." });
-    }
-
     const queryParams = { ...req.query };
     const forceRefresh = queryParams.refresh === "true";
     delete queryParams.refresh;
@@ -328,33 +433,14 @@ export const getOrderById = async (req, res) => {
       queryParams.expandSubResources = "true";
     }
 
-    // STEP 1: Determine the exact record type using a lightning-fast SuiteQL query
-    const sql = `SELECT recordtype FROM transaction WHERE id = ${orderId}`;
-    const suiteQlData = await netSuiteService.querySuiteQL(
-      sql,
-      1,
-      0,
+    const { netSuiteOrderId, restEndpointType } = await resolveOrderRecord(
+      req.params.id,
       forceRefresh,
     );
 
-    if (!suiteQlData.items || suiteQlData.items.length === 0) {
-      return res
-        .status(404)
-        .json({ success: false, error: "Order not found in NetSuite." });
-    }
-
-    let rawRecordType = suiteQlData.items[0].recordtype;
-
-    let restEndpointType;
-    if (rawRecordType === "salesorder") restEndpointType = "salesOrder";
-    else if (rawRecordType === "transferorder")
-      restEndpointType = "transferOrder";
-    else restEndpointType = rawRecordType;
-
-    // STEP 2: Fetch the full, expanded record using the standard REST API
     const data = await netSuiteService.request(
       "GET",
-      `${restEndpointType}/${orderId}`,
+      `${restEndpointType}/${netSuiteOrderId}`,
       queryParams,
       null,
       {},
@@ -363,75 +449,86 @@ export const getOrderById = async (req, res) => {
 
     res.status(200).json({ success: true, data, __recordType: restEndpointType });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message || error });
+    const statusCode = error.status || error.response?.status || 500;
+    res.status(statusCode).json({ success: false, error: error.message || error });
   }
 };
 
 // PATCH /api/netsuite/orders/:id
 export const updateOrderById = async (req, res) => {
   try {
-    const orderId = parseInt(req.params.id, 10);
-    if (isNaN(orderId)) {
-      return res
-        .status(400)
-        .json({ success: false, error: "Invalid Order ID." });
-    }
-
     if (!req.body || Object.keys(req.body).length === 0) {
       return res
         .status(400)
         .json({ success: false, error: "Update payload cannot be empty." });
     }
 
-    // Forward optional NetSuite PATCH query params (e.g., ?replace=item)
     const queryParams = { ...req.query };
     delete queryParams.refresh;
 
-    // STEP 1: Resolve whether this ID is a Sales Order or Transfer Order
-    const sql = `SELECT recordtype FROM transaction WHERE id = ${orderId}`;
-    const suiteQlData = await netSuiteService.querySuiteQL(sql, 1, 0, false);
+    const { netSuiteOrderId, restEndpointType } = await resolveOrderRecord(
+      req.params.id,
+      false,
+    );
 
-    if (!suiteQlData.items || suiteQlData.items.length === 0) {
-      return res
-        .status(404)
-        .json({ success: false, error: "Order not found in NetSuite." });
-    }
-
-    const rawRecordType = suiteQlData.items[0].recordtype;
-
-    let restEndpointType;
-    if (rawRecordType === "salesorder") restEndpointType = "salesOrder";
-    else if (rawRecordType === "transferorder")
-      restEndpointType = "transferOrder";
-    else {
-      return res.status(400).json({
-        success: false,
-        error: `Record ${orderId} is of type '${rawRecordType}', not a Sales Order or Transfer Order.`,
-      });
-    }
-
-    // STEP 2: PATCH the resolved record in NetSuite
     const data = await netSuiteService.request(
       "PATCH",
-      `${restEndpointType}/${orderId}`,
+      `${restEndpointType}/${netSuiteOrderId}`,
       queryParams,
       req.body,
     );
 
     return res.status(200).json({
       success: true,
-      message: `${restEndpointType} ${orderId} updated successfully.`,
+      message: `${restEndpointType} ${netSuiteOrderId} updated successfully.`,
       data: data || null,
       __recordType: restEndpointType,
     });
   } catch (error) {
-    const statusCode = error.response?.status || 500;
+    const statusCode = error.status || error.response?.status || 500;
     return res.status(statusCode).json({
       success: false,
       error: error.response?.data || error.message || error,
     });
   }
 };
+
+// DELETE /api/netsuite/orders/:id
+export const deleteOrderById = async (req, res) => {
+  try {
+    const { netSuiteOrderId, tranId, restEndpointType } = await resolveOrderRecord(
+      req.params.id,
+      true,
+    );
+
+    await netSuiteService.request(
+      "DELETE",
+      `${restEndpointType}/${netSuiteOrderId}`,
+    );
+
+    // Mark local shadow record as Cancelled if present in MongoDB
+    await NetSuiteOrder.findOneAndUpdate(
+      { netSuiteId: netSuiteOrderId },
+      { $set: { status: "Cancelled", cancelledAt: new Date() } },
+    ).catch(() => {});
+
+    return res.status(200).json({
+      success: true,
+      message: `${restEndpointType} ${tranId || netSuiteOrderId} deleted from NetSuite.`,
+      data: { netSuiteOrderId, tranId, recordType: restEndpointType },
+    });
+  } catch (error) {
+    const statusCode = error.status || error.response?.status || 500;
+    return res.status(statusCode).json({
+      success: false,
+      error: error.response?.data || error.message || error,
+    });
+  }
+};
+
+// =====================================================================
+// ITEM FULFILLMENT CRUD (SALES ORDER & TRANSFER ORDER)
+// =====================================================================
 
 // Reusable core service used by both POST /api/netsuite/orders/:id/fulfill
 // and shipStationController.js (generateOrderLabel)
@@ -444,54 +541,19 @@ export const executeNetSuiteOrderFulfillment = async (
     totalWeightOunces = 0,
     shippingCost,
     shipDate, // Optional YYYY-MM-DD
+    shipStatus = "C", // A = Picked, B = Packed, C = Shipped
     memo,
     carrierType = "",
-    locationId = 586, // Defaults to Hainsport Whs
+    locationId = 586,
     items, // Optional: omit to fulfill all open lines
   } = {},
 ) => {
-  const identifier = String(rawIdentifier || "").trim();
-  if (!identifier) {
-    const err = new Error("Order ID or Legacy Number is required.");
-    err.status = 400;
-    throw err;
-  }
-
-  // STEP 1: Normalize tracking numbers into package entries (NetSuite requires weight > 0 in lbs)
-  const totalWeightLbs = Math.max(Number(totalWeightOunces || 0) / 16, 0.1);
-  let normalizedPackages = [];
-
-  if (Array.isArray(packages) && packages.some((p) => p.trackingNumber)) {
-    normalizedPackages = packages
-      .filter((p) => p.trackingNumber && String(p.trackingNumber).trim())
-      .map((p, idx) => ({
-        trackingNumber: String(p.trackingNumber).trim(),
-        weightLbs: Number(
-          Math.max(
-            p.weightLbs || Number(p.weightInOunces || 0) / 16 || 0.1,
-            0.1,
-          ).toFixed(2),
-        ),
-        description: p.description || `Box ${idx + 1}`,
-      }));
-  } else {
-    const rawTrackingList = Array.isArray(trackingNumbers)
-      ? trackingNumbers
-      : String(trackingNumber || "")
-          .split(",")
-          .map((t) => t.trim());
-
-    const validTrackings = rawTrackingList.filter(Boolean);
-    const perBoxWeight = Number(
-      Math.max(totalWeightLbs / (validTrackings.length || 1), 0.1).toFixed(2),
-    );
-
-    normalizedPackages = validTrackings.map((tn, idx) => ({
-      trackingNumber: String(tn).trim(),
-      weightLbs: perBoxWeight,
-      description: `Box ${idx + 1}`,
-    }));
-  }
+  const normalizedPackages = normalizeTrackingPackages({
+    trackingNumber,
+    trackingNumbers,
+    packages,
+    totalWeightOunces,
+  });
 
   if (normalizedPackages.length === 0) {
     const err = new Error(
@@ -501,62 +563,144 @@ export const executeNetSuiteOrderFulfillment = async (
     throw err;
   }
 
-  // STEP 2: Resolve NetSuite internal ID, recordType, and shipMethod via SuiteQL
-  const isNumericId = /^\d+$/.test(identifier);
-  const safeTranId = identifier.replace(/'/g, "''").toLowerCase();
+  const { netSuiteOrderId, tranId, restEndpointType, shipMethodName } =
+    await resolveOrderRecord(rawIdentifier, true);
 
-  const lookupSql = isNumericId
-    ? `SELECT id, tranid, recordtype, BUILTIN.DF(shipmethod) AS shipmethod_name FROM transaction WHERE id = ${parseInt(identifier, 10)}`
-    : `SELECT id, tranid, recordtype, BUILTIN.DF(shipmethod) AS shipmethod_name FROM transaction WHERE recordtype IN ('salesorder', 'transferorder') AND LOWER(tranid) = '${safeTranId}'`;
+  const normalizedShipStatus = ["A", "B", "C"].includes(
+    String(shipStatus).toUpperCase(),
+  )
+    ? String(shipStatus).toUpperCase()
+    : "C";
 
-  const suiteQlData = await netSuiteService.querySuiteQL(lookupSql, 1, 0, true);
-
-  if (!suiteQlData.items || suiteQlData.items.length === 0) {
-    const err = new Error(`Order '${identifier}' not found in NetSuite.`);
-    err.status = 404;
-    throw err;
-  }
-
-  const nsTxn = suiteQlData.items[0];
-  const netSuiteOrderId = nsTxn.id;
-  const rawRecordType = nsTxn.recordtype;
-
-  let restEndpointType;
-  if (rawRecordType === "salesorder") restEndpointType = "salesOrder";
-  else if (rawRecordType === "transferorder") restEndpointType = "transferOrder";
-  else {
-    const err = new Error(
-      `Record ${netSuiteOrderId} is '${rawRecordType}', not a Sales Order or Transfer Order.`,
-    );
-    err.status = 400;
-    throw err;
-  }
-
-  // STEP 3: Build base Item Fulfillment transform payload
   const basePayload = {
-    shipStatus: { id: "C" }, // A = Picked, B = Packed, C = Shipped
+    shipStatus: { id: normalizedShipStatus },
     ...(shipDate ? { tranDate: shipDate } : {}),
     ...(memo ? { memo } : {}),
-    ...(shippingCost !== undefined && shippingCost !== null && !isNaN(Number(shippingCost))
+    ...(shippingCost !== undefined &&
+    shippingCost !== null &&
+    !isNaN(Number(shippingCost))
       ? { shippingCost: Number(shippingCost) }
       : {}),
   };
 
   if (Array.isArray(items) && items.length > 0) {
-    basePayload.item = {
-      items: items.map((line) => ({
-        orderLine: Number(line.orderLine),
-        itemReceive: line.itemReceive !== false,
-        ...(line.itemReceive !== false
+    // Fetch live order lines from NetSuite so we always match the exact product & orderLine
+    let liveOrderLines = [];
+    try {
+      const liveOrder = await netSuiteService.request(
+        "GET",
+        `${restEndpointType}/${netSuiteOrderId}`,
+        { expandSubResources: "true" },
+        null,
+        {},
+        true,
+      );
+      liveOrderLines = Array.isArray(liveOrder?.item?.items)
+        ? liveOrder.item.items
+        : [];
+    } catch {
+      liveOrderLines = [];
+    }
+
+    const lineByNumber = new Map();
+    const linesByItemId = new Map();
+    const linesByRefName = new Map();
+
+    liveOrderLines.forEach((nsLine) => {
+      const lineNum = Number(nsLine.line);
+      if (Number.isFinite(lineNum)) lineByNumber.set(lineNum, nsLine);
+
+      const itemId = nsLine.item?.id ? String(nsLine.item.id).trim() : "";
+      if (itemId) {
+        if (!linesByItemId.has(itemId)) linesByItemId.set(itemId, []);
+        linesByItemId.get(itemId).push(nsLine);
+      }
+
+      const refName = String(nsLine.item?.refName || "").trim().toLowerCase();
+      if (refName) {
+        if (!linesByRefName.has(refName)) linesByRefName.set(refName, []);
+        linesByRefName.get(refName).push(nsLine);
+      }
+    });
+
+    const resolvedByOrderLine = new Map();
+    const usedLineNums = new Set();
+
+    items.forEach((reqLine) => {
+      let matchedNsLine = null;
+
+      if (
+        reqLine.orderLine !== undefined &&
+        reqLine.orderLine !== null &&
+        lineByNumber.has(Number(reqLine.orderLine))
+      ) {
+        matchedNsLine = lineByNumber.get(Number(reqLine.orderLine));
+      } else if (reqLine.netSuiteItemId) {
+        const candidates =
+          linesByItemId.get(String(reqLine.netSuiteItemId).trim()) || [];
+        matchedNsLine =
+          candidates.find((c) => !usedLineNums.has(Number(c.line))) ||
+          candidates[0] ||
+          null;
+      } else {
+        const skuKey = String(reqLine.corporateSku || reqLine.sku || "")
+          .trim()
+          .toLowerCase();
+        const candidates = linesByRefName.get(skuKey) || [];
+        matchedNsLine =
+          candidates.find((c) => !usedLineNums.has(Number(c.line))) ||
+          candidates[0] ||
+          null;
+      }
+
+      const resolvedOrderLine = matchedNsLine
+        ? Number(matchedNsLine.line)
+        : reqLine.orderLine !== undefined && reqLine.orderLine !== null
+          ? Number(reqLine.orderLine)
+          : null;
+
+      if (!Number.isFinite(resolvedOrderLine)) return;
+      usedLineNums.add(resolvedOrderLine);
+
+      const qty = Number(reqLine.quantity) || 0;
+      const receive = reqLine.itemReceive !== false && qty > 0;
+      const lineLocationId =
+        reqLine.locationId ||
+        (matchedNsLine?.location?.id ? Number(matchedNsLine.location.id) : null) ||
+        locationId;
+
+      resolvedByOrderLine.set(resolvedOrderLine, {
+        orderLine: resolvedOrderLine,
+        itemReceive: receive,
+        ...(receive
           ? {
-              quantity: Number(line.quantity),
-              ...(restEndpointType === "salesOrder" && locationId
-                ? { location: { id: String(locationId) } }
+              quantity: qty,
+              ...(restEndpointType === "salesOrder" && lineLocationId
+                ? { location: { id: String(lineLocationId) } }
                 : {}),
             }
           : {}),
-      })),
-    };
+      });
+    });
+
+    // Explicitly set itemReceive: false on any open NetSuite lines not included above
+    liveOrderLines.forEach((nsLine) => {
+      const lineNum = Number(nsLine.line);
+      if (!Number.isFinite(lineNum) || resolvedByOrderLine.has(lineNum)) return;
+      const ordered = Number(nsLine.quantity) || 0;
+      const fulfilled = Number(nsLine.quantityFulfilled) || 0;
+      if (ordered - fulfilled > 0) {
+        resolvedByOrderLine.set(lineNum, {
+          orderLine: lineNum,
+          itemReceive: false,
+        });
+      }
+    });
+
+    const fulfillmentLineItems = Array.from(resolvedByOrderLine.values());
+    if (fulfillmentLineItems.length > 0) {
+      basePayload.item = { items: fulfillmentLineItems };
+    }
   }
 
   const transformQueryParams =
@@ -566,7 +710,6 @@ export const executeNetSuiteOrderFulfillment = async (
 
   const transformEndpoint = `${restEndpointType}/${netSuiteOrderId}/!transform/itemFulfillment`;
 
-  // STEP 4: Transform into Item Fulfillment (auto-fallback for FedEx/UPS/USPS sublists)
   let fulfillmentResponse;
   try {
     const payload = {
@@ -584,9 +727,7 @@ export const executeNetSuiteOrderFulfillment = async (
     const errDetail = JSON.stringify(
       firstError.response?.data || firstError.message || "",
     );
-    const fallbackSublist = detectCarrierSublist(
-      carrierType || nsTxn.shipmethod_name,
-    );
+    const fallbackSublist = detectCarrierSublist(carrierType || shipMethodName);
 
     if (
       fallbackSublist &&
@@ -609,11 +750,49 @@ export const executeNetSuiteOrderFulfillment = async (
     }
   }
 
+  const createdFulfillmentId = fulfillmentResponse?.id
+    ? String(fulfillmentResponse.id)
+    : null;
+  const trackingList = normalizedPackages.map((p) => p.trackingNumber);
+
+  // Sync fulfillment metadata back to local NetSuiteOrder if it exists
+  if (createdFulfillmentId) {
+    const cobraStatus = normalizedShipStatus === "C" ? "Shipped" : "Picked";
+    await NetSuiteOrder.findOneAndUpdate(
+      { netSuiteId: netSuiteOrderId },
+      {
+        $set: {
+          status: cobraStatus,
+          latestFulfillmentId: createdFulfillmentId,
+          "shippingDetails.trackingNumber": trackingList.join(", "),
+          ...(shippingCost !== undefined && !isNaN(Number(shippingCost))
+            ? { "shippingDetails.shippingCost": Number(shippingCost) }
+            : {}),
+          ...(normalizedShipStatus === "C"
+            ? { shippedAt: shipDate ? new Date(shipDate) : new Date() }
+            : {}),
+        },
+        $push: {
+          itemFulfillments: {
+            fulfillmentId: createdFulfillmentId,
+            shipStatus: normalizedShipStatus,
+            trackingNumbers: trackingList,
+            shippingCost: Number(shippingCost) || 0,
+            shipDate: shipDate ? new Date(shipDate) : new Date(),
+            memo: memo || "",
+          },
+        },
+      },
+    ).catch(() => {});
+  }
+
   return {
     netSuiteOrderId,
-    tranId: nsTxn.tranid,
+    tranId,
     recordType: restEndpointType,
-    trackingNumbers: normalizedPackages.map((p) => p.trackingNumber),
+    fulfillmentId: createdFulfillmentId,
+    shipStatus: normalizedShipStatus,
+    trackingNumbers: trackingList,
     fulfillment: fulfillmentResponse || null,
   };
 };
@@ -626,9 +805,9 @@ export const fulfillOrderById = async (req, res) => {
       req.body || {},
     );
 
-    return res.status(200).json({
+    return res.status(201).json({
       success: true,
-      message: `${result.recordType} ${result.tranId} marked as Shipped in NetSuite with ${result.trackingNumbers.length} tracking number(s).`,
+      message: `${result.recordType} ${result.tranId} fulfilled in NetSuite (Fulfillment ID: ${result.fulfillmentId || "created"}) with ${result.trackingNumbers.length} tracking number(s).`,
       data: result,
     });
   } catch (error) {
@@ -640,13 +819,250 @@ export const fulfillOrderById = async (req, res) => {
   }
 };
 
-// GET /api/netsuite/:recordType (Strictly used for basic REST records like Customer, Vendor, etc.)
+// GET /api/netsuite/orders/:id/fulfillments
+export const getOrderFulfillments = async (req, res) => {
+  try {
+    const forceRefresh = req.query.refresh === "true";
+    const { netSuiteOrderId, tranId, restEndpointType } =
+      await resolveOrderRecord(req.params.id, forceRefresh);
+
+    const sql = `
+      SELECT DISTINCT
+          f.id,
+          f.tranid,
+          f.trandate,
+          f.createddate,
+          f.status,
+          BUILTIN.DF(f.status) AS status_name,
+          f.memo,
+          f.linkedtrackingnumberlist
+      FROM transaction f
+      INNER JOIN NextTransactionLink ntl ON ntl.nextdoc = f.id
+      WHERE ntl.previousdoc = ${parseInt(netSuiteOrderId, 10)}
+        AND f.type = 'ItemShip'
+      ORDER BY f.id DESC
+    `;
+
+    const suiteQlData = await netSuiteService.querySuiteQL(
+      sql,
+      100,
+      0,
+      forceRefresh,
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        netSuiteOrderId,
+        tranId,
+        recordType: restEndpointType,
+        fulfillments: suiteQlData.items || [],
+      },
+    });
+  } catch (error) {
+    const statusCode = error.status || error.response?.status || 500;
+    return res.status(statusCode).json({
+      success: false,
+      error: error.response?.data || error.message || error,
+    });
+  }
+};
+
+// GET /api/netsuite/fulfillments/:fulfillmentId
+export const getFulfillmentById = async (req, res) => {
+  try {
+    const fulfillmentId = String(req.params.fulfillmentId || "").trim();
+    if (!/^\d+$/.test(fulfillmentId)) {
+      return res
+        .status(400)
+        .json({ success: false, error: "Invalid NetSuite Fulfillment ID." });
+    }
+
+    const queryParams = { ...req.query };
+    const forceRefresh = queryParams.refresh === "true";
+    delete queryParams.refresh;
+    if (queryParams.expandSubResources === undefined) {
+      queryParams.expandSubResources = "true";
+    }
+
+    const data = await netSuiteService.request(
+      "GET",
+      `itemFulfillment/${fulfillmentId}`,
+      queryParams,
+      null,
+      {},
+      forceRefresh,
+    );
+
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    const statusCode = error.status || error.response?.status || 500;
+    return res.status(statusCode).json({
+      success: false,
+      error: error.response?.data || error.message || error,
+    });
+  }
+};
+
+// PATCH /api/netsuite/fulfillments/:fulfillmentId
+export const updateFulfillmentById = async (req, res) => {
+  try {
+    const fulfillmentId = String(req.params.fulfillmentId || "").trim();
+    if (!/^\d+$/.test(fulfillmentId)) {
+      return res
+        .status(400)
+        .json({ success: false, error: "Invalid NetSuite Fulfillment ID." });
+    }
+
+    const {
+      shipStatus,
+      shipDate,
+      memo,
+      shippingCost,
+      trackingNumber,
+      trackingNumbers,
+      packages,
+      totalWeightOunces,
+      carrierType = "",
+      ...rawRest
+    } = req.body || {};
+
+    const basePayload = {
+      ...rawRest,
+      ...(shipStatus ? { shipStatus: { id: String(shipStatus).toUpperCase() } } : {}),
+      ...(shipDate ? { tranDate: shipDate } : {}),
+      ...(memo !== undefined ? { memo } : {}),
+      ...(shippingCost !== undefined &&
+      shippingCost !== null &&
+      !isNaN(Number(shippingCost))
+        ? { shippingCost: Number(shippingCost) }
+        : {}),
+    };
+
+    const normalizedPackages = normalizeTrackingPackages({
+      trackingNumber,
+      trackingNumbers,
+      packages,
+      totalWeightOunces,
+    });
+
+    const queryParams = { ...req.query };
+    delete queryParams.refresh;
+
+    let responseData;
+    if (normalizedPackages.length > 0) {
+      const replaceParams = { replace: "package", ...queryParams };
+      try {
+        responseData = await netSuiteService.request(
+          "PATCH",
+          `itemFulfillment/${fulfillmentId}`,
+          replaceParams,
+          {
+            ...basePayload,
+            ...buildPackageSublist(normalizedPackages, "package"),
+          },
+        );
+      } catch (firstError) {
+        const errDetail = JSON.stringify(
+          firstError.response?.data || firstError.message || "",
+        );
+        const fallbackSublist = detectCarrierSublist(carrierType);
+
+        if (
+          fallbackSublist &&
+          (errDetail.includes("Unknown field name 'package'") ||
+            errDetail.includes("NONEXISTENT_FIELD"))
+        ) {
+          responseData = await netSuiteService.request(
+            "PATCH",
+            `itemFulfillment/${fulfillmentId}`,
+            { ...queryParams, replace: fallbackSublist },
+            {
+              ...basePayload,
+              ...buildPackageSublist(normalizedPackages, fallbackSublist),
+            },
+          );
+        } else {
+          throw firstError;
+        }
+      }
+    } else {
+      if (Object.keys(basePayload).length === 0) {
+        return res
+          .status(400)
+          .json({ success: false, error: "Update payload cannot be empty." });
+      }
+      responseData = await netSuiteService.request(
+        "PATCH",
+        `itemFulfillment/${fulfillmentId}`,
+        queryParams,
+        basePayload,
+      );
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Item Fulfillment ${fulfillmentId} updated successfully in NetSuite.`,
+      data: responseData || { id: fulfillmentId },
+    });
+  } catch (error) {
+    const statusCode = error.status || error.response?.status || 500;
+    return res.status(statusCode).json({
+      success: false,
+      error: error.response?.data || error.message || error,
+    });
+  }
+};
+
+// DELETE /api/netsuite/fulfillments/:fulfillmentId
+export const deleteFulfillmentById = async (req, res) => {
+  try {
+    const fulfillmentId = String(req.params.fulfillmentId || "").trim();
+    if (!/^\d+$/.test(fulfillmentId)) {
+      return res
+        .status(400)
+        .json({ success: false, error: "Invalid NetSuite Fulfillment ID." });
+    }
+
+    await netSuiteService.request("DELETE", `itemFulfillment/${fulfillmentId}`);
+
+    // Remove fulfillment reference from any matching local NetSuiteOrder
+    await NetSuiteOrder.updateMany(
+      {
+        $or: [
+          { latestFulfillmentId: fulfillmentId },
+          { "itemFulfillments.fulfillmentId": fulfillmentId },
+        ],
+      },
+      {
+        $pull: { itemFulfillments: { fulfillmentId } },
+        $set: { latestFulfillmentId: null },
+      },
+    ).catch(() => {});
+
+    return res.status(200).json({
+      success: true,
+      message: `Item Fulfillment ${fulfillmentId} deleted from NetSuite.`,
+      data: { fulfillmentId },
+    });
+  } catch (error) {
+    const statusCode = error.status || error.response?.status || 500;
+    return res.status(statusCode).json({
+      success: false,
+      error: error.response?.data || error.message || error,
+    });
+  }
+};
+
+// =====================================================================
+// GENERIC REST RECORD CRUD
+// =====================================================================
+
+// GET /api/netsuite/:recordType
 export const getAllRecords = async (req, res) => {
   try {
     const recordType = req.params.recordType;
-    const limit = req.query.limit
-      ? Math.min(Number(req.query.limit), 1000)
-      : 50;
+    const limit = req.query.limit ? Math.min(Number(req.query.limit), 1000) : 50;
     const offset = req.query.offset ? Number(req.query.offset) : 0;
     const search = req.query.q ? req.query.q.trim() : "";
     const forceRefresh = req.query.refresh === "true";
@@ -665,7 +1081,7 @@ export const getAllRecords = async (req, res) => {
 
     res.status(200).json({ success: true, data });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message || error });
+    res.status(error.status || 500).json({ success: false, error: error.message || error });
   }
 };
 
@@ -690,7 +1106,7 @@ export const getRecordById = async (req, res) => {
     );
     res.status(200).json({ success: true, data });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message || error });
+    res.status(error.status || 500).json({ success: false, error: error.message || error });
   }
 };
 
@@ -705,7 +1121,7 @@ export const createRecord = async (req, res) => {
     );
     res.status(201).json({ success: true, data });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message || error });
+    res.status(error.status || 500).json({ success: false, error: error.message || error });
   }
 };
 
@@ -720,7 +1136,7 @@ export const updateRecord = async (req, res) => {
     );
     res.status(200).json({ success: true, data });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message || error });
+    res.status(error.status || 500).json({ success: false, error: error.message || error });
   }
 };
 
@@ -733,6 +1149,6 @@ export const deleteRecord = async (req, res) => {
     );
     res.status(204).send();
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message || error });
+    res.status(error.status || 500).json({ success: false, error: error.message || error });
   }
 };

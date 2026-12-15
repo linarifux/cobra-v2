@@ -31,7 +31,6 @@ class NetSuiteClient {
             timeout: 60000
         });
 
-        // INCREASED CONCURRENCY TO 5 FOR FASTER REST API BULK PROCESSING
         this.maxConcurrent = 5;
         this.activeRequests = 0;
         this.queue = [];
@@ -107,7 +106,7 @@ class NetSuiteClient {
                 data
             });
 
-            // NetSuite returns 204 No Content with a Location header on POST / !transform writes
+            // NetSuite returns 204 No Content with a Location header on POST / PATCH / !transform writes
             if (response.status === 204 || response.data === '' || response.data === undefined) {
                 const location = response.headers?.location || null;
                 if (location) {
@@ -140,7 +139,6 @@ class NetSuiteClient {
 
             console.error('NetSuite API Error:', nsData || error.message);
 
-            // Preserve response/status on the Error object for controller status codes & retry logic
             const wrappedError = new Error(detailedMessage);
             wrappedError.status = statusCode || 500;
             wrappedError.response = error.response;
@@ -230,6 +228,22 @@ class NetSuiteClient {
         }
 
         return this._enqueueWithDeduplication(cacheKey, 'GET', fullUrl, null, customHeaders);
+    }
+
+    async fetchMetadataCatalog(recordType, forceRefresh = false) {
+        const cleanType = String(recordType || '').trim();
+        if (!cleanType) {
+            throw new Error('Record type is required to fetch NetSuite metadata.');
+        }
+
+        return this.request(
+            'GET',
+            `metadata-catalog/${cleanType}`,
+            {},
+            null,
+            { Accept: 'application/swagger+json' },
+            forceRefresh
+        );
     }
 
     async querySuiteQL(sqlQuery, limit = 1000, offset = 0, forceRefresh = false) {

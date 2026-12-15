@@ -13,6 +13,7 @@ import {
   GitFork,
   ExternalLink,
   X,
+  Trash2,
 } from 'lucide-react';
 
 import jsPDF from 'jspdf';
@@ -26,6 +27,8 @@ import {
 } from '../store/slices/orderSlice';
 import {
   fulfillNetSuiteOrder,
+  fetchNetSuiteOrderFulfillments,
+  deleteNetSuiteFulfillment,
   invalidateNetSuiteCache
 } from '../store/slices/netSuiteSlice';
 import {
@@ -169,7 +172,11 @@ export default function OrderDetailsPage() {
 
   // Access core Redux state
   const { currentOrder, status: orderLoadStatus, error: orderError } = useSelector((state) => state.orders || {});
-  const { fulfillmentStatus: nsFulfillmentStatus } = useSelector((state) => state.netsuite || {});
+  const {
+    fulfillmentStatus: nsFulfillmentStatus,
+    fulfillmentsByOrderId: nsFulfillmentsByOrderId = {},
+    fulfillmentsListStatus: nsFulfillmentsListStatus = 'idle',
+  } = useSelector((state) => state.netsuite || {});
   const {
     shipmentsById: ssShipmentsById = {},
     selectedShipment: ssSelectedShipment = null,
@@ -328,6 +335,7 @@ export default function OrderDetailsPage() {
       ['pending', 'awaiting_payment', 'on_hold'].includes(liveShipStationStatus));
 
   const isNetSuiteOrder = currentOrder?.orderSource === 'NETSUITE';
+  const nsOrderLookupKey = currentOrder?.netSuiteId || currentOrder?.legacyNumber || '';
   const isWooCommerceOrder = currentOrder?.orderSource === 'WOOCOMMERCE';
   const wooOrderNumber =
     currentOrder?.legacyNumber ||
@@ -335,6 +343,34 @@ export default function OrderDetailsPage() {
     ssData?.externalShipmentId ||
     '';
   const isSyncingNetSuite = nsFulfillmentStatus === 'loading';
+
+  // Live NetSuite Item Fulfillments for this order (prevents duplicate fulfillment syncs across page reloads)
+  const linkedNsFulfillments = useMemo(() => {
+    if (!isNetSuiteOrder || !nsOrderLookupKey) return [];
+    const byKey = nsFulfillmentsByOrderId[String(nsOrderLookupKey)];
+    const byLegacy = currentOrder?.legacyNumber
+      ? nsFulfillmentsByOrderId[String(currentOrder.legacyNumber)]
+      : null;
+    return Array.isArray(byKey)
+      ? byKey
+      : Array.isArray(byLegacy)
+        ? byLegacy
+        : [];
+  }, [isNetSuiteOrder, nsOrderLookupKey, currentOrder?.legacyNumber, nsFulfillmentsByOrderId]);
+
+  const isAlreadyFulfilledInNetSuite =
+    netSuiteSyncState.synced || linkedNsFulfillments.length > 0;
+
+  // Fetch linked NetSuite Item Fulfillments whenever viewing a NetSuite-sourced order
+  useEffect(() => {
+    if (!isNetSuiteOrder || !nsOrderLookupKey) return;
+    dispatch(
+      fetchNetSuiteOrderFulfillments({
+        orderIdOrTranId: nsOrderLookupKey,
+        forceRefresh: true,
+      })
+    );
+  }, [isNetSuiteOrder, nsOrderLookupKey, dispatch]);
 
   const handleCopyWooOrderNumber = async () => {
     if (!wooOrderNumber) return;
@@ -374,6 +410,25 @@ export default function OrderDetailsPage() {
   const orderCreatorName = orderCreator
     ? (orderCreator.name || orderCreator.firstName || orderCreator.email)
     : (isNetSuiteOrder ? 'NetSuite Import' : isWooCommerceOrder ? 'WooCommerce Import' : null);
+
+  // Build exact NetSuite product line items (preserving orderLine, netSuiteItemId, and corporateSku)
+  const buildNetSuiteLineItemsPayload = useCallback(() => {
+    return items.map((item) => {
+      const matchedStock = findMatchingInventoryItem(inventoryData, item.sku, orderCustomerId);
+      const resolvedCorporateSku =
+        item.corporateSku || matchedStock?.corporateSku || item.sku;
+      return {
+        ...(item.orderLine !== undefined && item.orderLine !== null
+          ? { orderLine: Number(item.orderLine) }
+          : {}),
+        ...(item.netSuiteItemId ? { netSuiteItemId: String(item.netSuiteItemId) } : {}),
+        corporateSku: String(resolvedCorporateSku || '').trim(),
+        sku: String(item.sku || '').trim(),
+        quantity: Math.max(1, Number(item.qty) || 1),
+        itemReceive: true,
+      };
+    });
+  }, [items, inventoryData, orderCustomerId]);
 
   // Live shipping address payload helper (ensures Rate Browser, Save, Create Shipment & Label all send identical ship_to)
   const buildLiveShippingAddressPayload = () => ({
@@ -838,6 +893,9 @@ export default function OrderDetailsPage() {
           id: generateLocalId(),
           name: i.name,
           sku: i.sku,
+          corporateSku: i.corporateSku || matchedStock?.corporateSku || '',
+          orderLine: i.orderLine !== undefined && i.orderLine !== null ? Number(i.orderLine) : null,
+          netSuiteItemId: i.netSuiteItemId || '',
           qty: i.quantity,
           price: i.unitPrice,
           weight: matchedStock?.weight ?? i.weight ?? 0,
@@ -1034,9 +1092,9 @@ export default function OrderDetailsPage() {
     }
   };
 
-  // Manual retry / push fulfillment to NetSuite
+  // Manual retry / push fulfillment to NetSuite (sends exact mapped NetSuite products & tracking)
   const handleSyncToNetSuite = async () => {
-    const orderIdOrTranId = currentOrder?.netSuiteId || currentOrder?.legacyNumber;
+    const orderIdOrTranId = nsOrderLookupKey;
     const trackingStr = String(shipping.trackingNumber || currentOrder?.shippingDetails?.trackingNumber || '').trim();
 
     if (!isNetSuiteOrder || !orderIdOrTranId) {
@@ -1046,7 +1104,10 @@ export default function OrderDetailsPage() {
       return toast.warning("Add a tracking number before syncing to NetSuite.");
     }
 
+    const nsItemsPayload = buildNetSuiteLineItemsPayload();
+
     const fulfillmentPayload = {
+      shipStatus: 'C',
       trackingNumber: trackingStr,
       totalWeightOunces: Number(finalPayloadWeightOz) || Number(currentOrder?.shippingDetails?.totalWeightOunces || 0),
       shippingCost: effectiveShippingCost,
@@ -1054,6 +1115,7 @@ export default function OrderDetailsPage() {
       carrierType: shipping.carrierType || currentOrder?.shippingDetails?.carrierType || '',
       memo: `Shipped via COBRA (${currentOrder?.orderNumber || 'N/A'})`,
       locationId: 586,
+      ...(nsItemsPayload.length > 0 ? { items: nsItemsPayload } : {}),
     };
 
     try {
@@ -1062,7 +1124,7 @@ export default function OrderDetailsPage() {
       ).unwrap();
 
       toast.promise(syncPromise, {
-        loading: `Syncing tracking to NetSuite (${orderIdOrTranId})...`,
+        loading: `Syncing fulfillment to NetSuite (${orderIdOrTranId})...`,
         success: `NetSuite order ${orderIdOrTranId} marked Shipped with tracking!`,
         error: (err) => `NetSuite sync failed: ${err}`
       });
@@ -1070,11 +1132,55 @@ export default function OrderDetailsPage() {
       await syncPromise;
       setNetSuiteSyncState({ synced: true, error: null });
       dispatch(invalidateNetSuiteCache());
+      dispatch(
+        fetchNetSuiteOrderFulfillments({
+          orderIdOrTranId,
+          forceRefresh: true,
+        })
+      );
     } catch (err) {
       setNetSuiteSyncState({
         synced: false,
         error: typeof err === 'string' ? err : (err?.message || 'NetSuite fulfillment sync failed.')
       });
+    }
+  };
+
+  // Delete/void a linked NetSuite Item Fulfillment (e.g. after voiding a shipping label)
+  const handleDeleteNetSuiteFulfillment = async (fulfillmentId, tranId) => {
+    if (
+      !window.confirm(
+        `Delete Item Fulfillment ${tranId || fulfillmentId} in NetSuite? This will reopen the order lines in NetSuite.`
+      )
+    ) {
+      return;
+    }
+
+    try {
+      const actionPromise = dispatch(
+        deleteNetSuiteFulfillment({
+          fulfillmentId,
+          orderId: nsOrderLookupKey,
+        })
+      ).unwrap();
+
+      toast.promise(actionPromise, {
+        loading: `Deleting NetSuite Item Fulfillment ${tranId || fulfillmentId}...`,
+        success: 'Item Fulfillment deleted from NetSuite.',
+        error: (err) => `Delete failed: ${err}`,
+      });
+
+      await actionPromise;
+      setNetSuiteSyncState({ synced: false, error: null });
+      dispatch(invalidateNetSuiteCache());
+      dispatch(
+        fetchNetSuiteOrderFulfillments({
+          orderIdOrTranId: nsOrderLookupKey,
+          forceRefresh: true,
+        })
+      );
+    } catch (err) {
+      console.error(err);
     }
   };
 
@@ -1438,7 +1544,7 @@ export default function OrderDetailsPage() {
       return;
     }
 
-    // Preserve exact user/Rate Browser package weights without reverting to derivedItemWeightOz
+    // Preserve exact user/Rate Browser package weights and NetSuite item mapping metadata
     const payloadPackages = [...packages];
     const liveShippingAddress = buildLiveShippingAddressPayload();
 
@@ -1455,6 +1561,9 @@ export default function OrderDetailsPage() {
       processingFees: processingFeesPreview,
       items: items.map(item => ({
         sku: item.sku,
+        ...(item.corporateSku ? { corporateSku: item.corporateSku } : {}),
+        ...(item.orderLine !== undefined && item.orderLine !== null ? { orderLine: Number(item.orderLine) } : {}),
+        ...(item.netSuiteItemId ? { netSuiteItemId: item.netSuiteItemId } : {}),
         name: item.name,
         quantity: Number(item.qty),
         unitPrice: Number(item.price),
@@ -1561,6 +1670,9 @@ export default function OrderDetailsPage() {
       processingFees: processingFeesPreview,
       items: items.map(item => ({
         sku: item.sku,
+        ...(item.corporateSku ? { corporateSku: item.corporateSku } : {}),
+        ...(item.orderLine !== undefined && item.orderLine !== null ? { orderLine: Number(item.orderLine) } : {}),
+        ...(item.netSuiteItemId ? { netSuiteItemId: item.netSuiteItemId } : {}),
         name: item.name,
         quantity: Number(item.qty),
         unitPrice: Number(item.price),
@@ -1619,7 +1731,6 @@ export default function OrderDetailsPage() {
     const activeCartons = Number(modalCartoonsCount) || Number(cartoonsCount) || 0;
     const liveShippingAddress = buildLiveShippingAddressPayload();
 
-    // 1. Prepare ShipStation Payload
     const shipstationPayload = {
       packages: packages.map(p => ({
         packageCode: p.packageCode || 'package',
@@ -1643,7 +1754,6 @@ export default function OrderDetailsPage() {
       processingFees: processingFeesPreview
     };
 
-    // 2. Prepare Database Update Payload (ensure status, carrierId & shipmentCreatedAt are saved)
     const updatePayload = {
       status: 'Picked',
       shipmentCreatedAt: shipmentCreatedAt
@@ -1657,12 +1767,10 @@ export default function OrderDetailsPage() {
     };
 
     try {
-      // Save modified metrics & timeline timestamp to database instantly
       await dispatch(updateOrder({ id: currentOrder._id, updateData: updatePayload })).unwrap();
 
       let updatedOrder = null;
 
-      // If previous ShipStation shipment was cancelled, update/reactivate via PUT; otherwise POST
       if (isShipStationCancelled) {
         const res = await api.put(
           `/shipstation/shipments/${currentOrder._id}`,
@@ -1689,7 +1797,6 @@ export default function OrderDetailsPage() {
       dispatch(invalidateShipStationShipmentCache());
       setCreateShipmentModalOpen(false);
 
-      // Refresh order & live ShipStation shipment immediately so the new orderNumber renders without reload
       const refreshedRes = await dispatch(fetchOrderById(currentOrder._id)).unwrap();
       const refreshedOrder = refreshedRes?.data?.order || refreshedRes?.order || refreshedRes || updatedOrder;
       const newShipmentId =
@@ -1705,7 +1812,6 @@ export default function OrderDetailsPage() {
         );
       }
 
-      // Refresh orders list in background so the updated orderNumber also shows on the Orders page
       dispatch(fetchOrders({}));
     } catch (error) {
       const errMsg =
@@ -1745,7 +1851,8 @@ export default function OrderDetailsPage() {
       totalBoxes: packages.length,
       weightInOunces: finalPayloadWeightOz,
       totalWeightOunces: finalPayloadWeightOz,
-      processingFees: processingFeesPreview
+      processingFees: processingFeesPreview,
+      ...(isNetSuiteOrder ? { netSuiteItems: buildNetSuiteLineItemsPayload() } : {}),
     };
 
     try {
@@ -1800,7 +1907,6 @@ export default function OrderDetailsPage() {
         response.shippingCost ??
         0;
 
-      // Unlock shipping cost display immediately with the live rate billed by ShipStation
       setPurchasedLabelId(returnedLabelId);
       setShipping(prev => ({
         ...prev,
@@ -1812,7 +1918,6 @@ export default function OrderDetailsPage() {
         setOrderStatus('Shipped');
       }
 
-      // Immediately reflect updated lifecycle timestamps from the saved order
       applyOrderTimestamps(response.order);
       if (!response.order?.shippedAt) {
         setShippedAt(formatDatetimeLocal(new Date().toISOString()));
@@ -1828,7 +1933,6 @@ export default function OrderDetailsPage() {
         });
       }
 
-      // Surface any carrier rate delta if billed amount differs from quoted estimate
       if (Math.abs(Number(response.costDelta || 0)) >= 0.01) {
         toast.info(
           `Carrier billed $${Number(returnedShippingCost).toFixed(2)} (quoted $${Number(
@@ -1842,6 +1946,14 @@ export default function OrderDetailsPage() {
         if (response.netSuiteSync.synced) {
           setNetSuiteSyncState({ synced: true, error: null });
           dispatch(invalidateNetSuiteCache());
+          if (nsOrderLookupKey) {
+            dispatch(
+              fetchNetSuiteOrderFulfillments({
+                orderIdOrTranId: nsOrderLookupKey,
+                forceRefresh: true,
+              })
+            );
+          }
           toast.success(
             `NetSuite order ${response.netSuiteSync.data?.tranId || currentOrder.legacyNumber} marked Shipped with tracking.`
           );
@@ -1901,6 +2013,14 @@ export default function OrderDetailsPage() {
       setFulfillOpen(false);
       dispatch(invalidateShipStationShipmentCache());
       dispatch(fetchOrderById(currentOrder._id));
+      if (isNetSuiteOrder && nsOrderLookupKey) {
+        dispatch(
+          fetchNetSuiteOrderFulfillments({
+            orderIdOrTranId: nsOrderLookupKey,
+            forceRefresh: true,
+          })
+        );
+      }
     } catch (err) {
       toast.error("Failed to void label", { description: typeof err === 'string' ? err : err.message });
     } finally {
@@ -2063,53 +2183,113 @@ export default function OrderDetailsPage() {
         </div>
       )}
 
-      {/* NetSuite Fulfillment Sync Status / Manual Retry Bar */}
-      {isNetSuiteOrder && currentOrder.legacyNumber && (netSuiteSyncState.error || netSuiteSyncState.synced || shipping.trackingNumber) && (
+      {/* NetSuite Fulfillment Sync Status / Live Item Fulfillments / Manual Retry Bar */}
+      {isNetSuiteOrder && nsOrderLookupKey && (netSuiteSyncState.error || isAlreadyFulfilledInNetSuite || shipping.trackingNumber) && (
         <div
-          className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-2xl border backdrop-blur-xl shadow-sm ${
+          className={`flex flex-col gap-3 px-4 py-3.5 rounded-2xl border backdrop-blur-xl shadow-sm ${
             netSuiteSyncState.error
               ? 'bg-amber-50/90 border-amber-200 text-amber-900'
-              : netSuiteSyncState.synced
+              : isAlreadyFulfilledInNetSuite
                 ? 'bg-emerald-50/90 border-emerald-200 text-emerald-900'
                 : 'bg-purple-50/80 border-purple-200 text-purple-900'
           }`}
         >
-          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-            {netSuiteSyncState.error ? (
-              <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
-            ) : (
-              <CheckCircle2 size={16} className={netSuiteSyncState.synced ? 'text-emerald-600 shrink-0' : 'text-purple-600 shrink-0'} />
-            )}
-            <div className="text-xs min-w-0">
-              <p className="font-black uppercase tracking-wider text-[10px]">
-                {netSuiteSyncState.error
-                  ? `NetSuite Sync Failed (${currentOrder.legacyNumber})`
-                  : netSuiteSyncState.synced
-                    ? `NetSuite Synced (${currentOrder.legacyNumber})`
-                    : `NetSuite Order Ready to Sync (${currentOrder.legacyNumber})`}
-              </p>
-              <p className="text-[11px] font-medium opacity-80 truncate">
-                {netSuiteSyncState.error
-                  ? netSuiteSyncState.error
-                  : netSuiteSyncState.synced
-                    ? `Marked as Shipped in NetSuite with tracking: ${shipping.trackingNumber}`
-                    : `Tracking ${shipping.trackingNumber} can be pushed to NetSuite as Shipped.`}
-              </p>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              {netSuiteSyncState.error ? (
+                <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+              ) : (
+                <CheckCircle2
+                  size={16}
+                  className={isAlreadyFulfilledInNetSuite ? 'text-emerald-600 shrink-0' : 'text-purple-600 shrink-0'}
+                />
+              )}
+              <div className="text-xs min-w-0">
+                <p className="font-black uppercase tracking-wider text-[10px]">
+                  {netSuiteSyncState.error
+                    ? `NetSuite Sync Failed (${currentOrder.legacyNumber || nsOrderLookupKey})`
+                    : isAlreadyFulfilledInNetSuite
+                      ? `NetSuite Fulfilled (${currentOrder.legacyNumber || nsOrderLookupKey})`
+                      : `NetSuite Order Ready to Sync (${currentOrder.legacyNumber || nsOrderLookupKey})`}
+                </p>
+                <p className="text-[11px] font-medium opacity-80 truncate">
+                  {netSuiteSyncState.error
+                    ? netSuiteSyncState.error
+                    : isAlreadyFulfilledInNetSuite
+                      ? `${linkedNsFulfillments.length || 1} Item Fulfillment record(s) synced in NetSuite${shipping.trackingNumber ? ` (Tracking: ${shipping.trackingNumber})` : ''}.`
+                      : `Tracking ${shipping.trackingNumber} and ${items.length} product line(s) ready to push to NetSuite as Shipped.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  dispatch(
+                    fetchNetSuiteOrderFulfillments({
+                      orderIdOrTranId: nsOrderLookupKey,
+                      forceRefresh: true,
+                    })
+                  )
+                }
+                disabled={nsFulfillmentsListStatus === 'loading'}
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-white/80 border border-slate-200 text-slate-700 text-[10px] font-black uppercase tracking-widest hover:bg-white transition-all disabled:opacity-60 cursor-pointer"
+                title="Refresh NetSuite fulfillments"
+              >
+                <RefreshCw
+                  size={11}
+                  className={nsFulfillmentsListStatus === 'loading' ? 'animate-spin' : ''}
+                />
+              </button>
+
+              {(!isAlreadyFulfilledInNetSuite || netSuiteSyncState.error) && (
+                <button
+                  type="button"
+                  onClick={handleSyncToNetSuite}
+                  disabled={isSyncingNetSuite}
+                  className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 text-brand-gold text-[10px] font-black uppercase tracking-widest hover:bg-slate-800 transition-all shadow-sm disabled:opacity-60 cursor-pointer"
+                >
+                  {isSyncingNetSuite ? (
+                    <><Loader2 size={12} className="animate-spin" /> Syncing...</>
+                  ) : (
+                    <><RefreshCw size={12} /> {netSuiteSyncState.error ? 'Retry NetSuite Sync' : 'Sync to NetSuite'}</>
+                  )}
+                </button>
+              )}
             </div>
           </div>
 
-          {!netSuiteSyncState.synced && (
-            <button
-              onClick={handleSyncToNetSuite}
-              disabled={isSyncingNetSuite}
-              className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 text-brand-gold text-[10px] font-black uppercase tracking-widest hover:bg-slate-800 transition-all shadow-sm disabled:opacity-60 shrink-0"
-            >
-              {isSyncingNetSuite ? (
-                <><Loader2 size={12} className="animate-spin" /> Syncing...</>
-              ) : (
-                <><RefreshCw size={12} /> {netSuiteSyncState.error ? 'Retry NetSuite Sync' : 'Sync to NetSuite'}</>
-              )}
-            </button>
+          {linkedNsFulfillments.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-emerald-200/70">
+              {linkedNsFulfillments.map((f) => (
+                <div
+                  key={f.id}
+                  className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-[11px] text-slate-800"
+                >
+                  <span className="font-mono font-black text-emerald-800">
+                    {f.tranid || `IF #${f.id}`}
+                  </span>
+                  <span className="text-[9px] font-black uppercase text-emerald-600">
+                    {f.status_name || f.status || 'Shipped'}
+                  </span>
+                  {f.linkedtrackingnumberlist && (
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {f.linkedtrackingnumberlist}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteNetSuiteFulfillment(f.id, f.tranid)}
+                    disabled={isSyncingNetSuite}
+                    title="Delete Item Fulfillment in NetSuite"
+                    className="p-0.5 rounded text-slate-400 hover:text-red-600 transition-colors cursor-pointer disabled:opacity-40"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       )}
@@ -2249,6 +2429,8 @@ export default function OrderDetailsPage() {
               orderSource={currentOrder.orderSource}
               customerName={currentOrder.customer?.customerName}
               divisionName={currentOrder.division?.divisionName}
+              recordType={currentOrder.orderType === 'TRANSFER' ? 'transferOrder' : 'salesOrder'}
+              fulfillmentsCount={linkedNsFulfillments.length}
             />
           )}
 

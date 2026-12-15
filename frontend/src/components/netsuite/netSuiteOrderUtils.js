@@ -38,10 +38,12 @@ export const determineShippingService = (
 
   // 1. Check LTL Freight Providers first
   if (lowerStr.includes("freight")) {
-    const matchedFreight = freightProvidersData.find(
+    const matchedFreight = (freightProvidersData || []).find(
       (fp) =>
-        lowerStr.includes(fp.providerCode.toLowerCase()) ||
-        lowerStr.includes(fp.accountName.toLowerCase()),
+        (fp?.providerCode &&
+          lowerStr.includes(String(fp.providerCode).toLowerCase())) ||
+        (fp?.accountName &&
+          lowerStr.includes(String(fp.accountName).toLowerCase())),
     );
 
     if (matchedFreight) {
@@ -55,14 +57,17 @@ export const determineShippingService = (
 
   // 2. Check standard parcel carriers
   const cleanNS = lowerStr.replace(/[^a-z0-9]/g, "");
-  for (const carrier of carriersData) {
-    if (!carrier.enabledServices) continue;
+  for (const carrier of carriersData || []) {
+    if (!carrier?.enabledServices) continue;
 
     const matchedService = carrier.enabledServices.find((s) => {
-      const cleanService = s.serviceName
+      const cleanService = String(s?.serviceName || "")
         .toLowerCase()
         .replace(/[^a-z0-9]/g, "");
-      return cleanNS.includes(cleanService) || cleanService.includes(cleanNS);
+      return (
+        cleanService &&
+        (cleanNS.includes(cleanService) || cleanService.includes(cleanNS))
+      );
     });
 
     if (matchedService) {
@@ -93,7 +98,6 @@ export const mapNetSuiteRecordToState = (
     rawStatus.includes("pending fulfillment") ||
     rawStatus.includes("pending approval");
 
-  // Only map to "New" if NetSuite status is Pending; otherwise keep original status
   const orderStatus = isPendingStatus ? "New" : originalStatus || "New";
 
   let fallbackName =
@@ -134,7 +138,6 @@ export const mapNetSuiteRecordToState = (
     freightProvidersData,
   );
 
-  // Do not import NetSuite's shipping rate — stays 0 until ShipStation generates the label
   const shipping = {
     carrierId: mappedCarrier.carrierId,
     carrierType: mappedCarrier.carrierType || rawShipMethod || "N/A",
@@ -146,7 +149,8 @@ export const mapNetSuiteRecordToState = (
 
   const lineItems = record.item?.items || [];
   const items = lineItems.map((i) => {
-    const netSuiteSku = String(i.item?.refName || i.item?.id || "UNKNOWN").trim();
+    const netSuiteItemId = i.item?.id ? String(i.item.id).trim() : "";
+    const netSuiteSku = String(i.item?.refName || netSuiteItemId || "UNKNOWN").trim();
     const rawName = i.description || i.name || "Unknown Item";
 
     const matchedStock = inventoryData.find((inv) => {
@@ -166,12 +170,17 @@ export const mapNetSuiteRecordToState = (
 
     return {
       id: generateLocalId(),
+      orderLine: i.line !== undefined && i.line !== null ? Number(i.line) : null,
+      netSuiteItemId,
+      netSuiteLocationId: i.location?.id ? Number(i.location.id) : null,
       name: matchedStock
         ? matchedStock.itemName || matchedStock.name || rawName
         : rawName,
       sku: matchedStock?.sku || netSuiteSku,
       corporateSku: netSuiteSku,
       qty: Number(i.quantity) || 1,
+      quantityFulfilled: Number(i.quantityFulfilled) || 0,
+      quantityBackOrdered: Number(i.quantityBackOrdered) || 0,
       price: isTransfer ? 0 : cobraUnitCost,
       weight: matchedStock?.weight || 0,
       mappedViaApi: Boolean(matchedStock?.sku),
@@ -317,7 +326,7 @@ export const buildCobraCreationPayload = ({
     carrierType: shipping.carrierType,
     serviceCode: shipping.serviceCode,
     trackingNumber: shipping.trackingNumber,
-    shippingCost: 0, // Always 0 on initial COBRA import; populated by ShipStation on label purchase
+    shippingCost: 0,
     cartoons: cartoonsCount,
     pallets: palletsCount,
     totalBoxes: packages.length,
@@ -327,6 +336,9 @@ export const buildCobraCreationPayload = ({
   },
   items: items.map((i) => ({
     sku: i.sku,
+    corporateSku: i.corporateSku || i.sku,
+    orderLine: i.orderLine ?? undefined,
+    netSuiteItemId: i.netSuiteItemId || undefined,
     name: i.name,
     quantity: i.qty,
     unitPrice: i.price,
@@ -338,15 +350,21 @@ export const buildCobraCreationPayload = ({
   processingFees: processingFeesPreview,
 });
 
+export const buildNetSuiteOrderUpdatePayload = ({ notes }) => ({
+  memo: notes || "",
+});
+
 export const buildNetSuiteFulfillmentPayload = ({
   order,
   labelResponse = {},
   shipping = {},
   packages = [],
   totalWeightOunces = 0,
+  shipStatus = "C",
+  memo = "",
+  items = [],
   locationId = 586,
 }) => {
-  // Support single tracking number, comma-separated list, or multi-box packages from ShipStation
   const labelPackages = Array.isArray(labelResponse.packages)
     ? labelResponse.packages
     : [];
@@ -391,12 +409,41 @@ export const buildNetSuiteFulfillmentPayload = ({
     order?.shippingDetails?.shippingCost;
 
   const rawShipDate = labelResponse.shipDate || new Date().toISOString();
-  const shipDate = String(rawShipDate).split("T")[0]; // YYYY-MM-DD
+  const shipDate = String(rawShipDate).split("T")[0];
+
+  const validLineItems = Array.isArray(items)
+    ? items
+        .filter(
+          (i) =>
+            (i.orderLine !== null && i.orderLine !== undefined) ||
+            Boolean(i.netSuiteItemId) ||
+            Boolean(i.corporateSku || i.sku),
+        )
+        .map((i) => {
+          const qty = Number(i.quantity ?? i.qty ?? 0);
+          const receive = i.itemReceive !== false && qty > 0;
+          return {
+            ...(i.orderLine !== null && i.orderLine !== undefined
+              ? { orderLine: Number(i.orderLine) }
+              : {}),
+            ...(i.netSuiteItemId ? { netSuiteItemId: String(i.netSuiteItemId) } : {}),
+            ...(i.corporateSku ? { corporateSku: String(i.corporateSku) } : {}),
+            ...(i.sku ? { sku: String(i.sku) } : {}),
+            ...(i.netSuiteLocationId
+              ? { locationId: Number(i.netSuiteLocationId) }
+              : {}),
+            itemReceive: receive,
+            ...(receive ? { quantity: qty } : {}),
+          };
+        })
+    : [];
 
   return {
+    shipStatus,
     trackingNumber: primaryTracking,
     ...(trackingList ? { trackingNumbers: trackingList } : {}),
     ...(mergedPackages.length > 0 ? { packages: mergedPackages } : {}),
+    ...(validLineItems.length > 0 ? { items: validLineItems } : {}),
     totalWeightOunces:
       Number(totalWeightOunces) ||
       Number(order?.shippingDetails?.totalWeightOunces || 0),
@@ -410,7 +457,7 @@ export const buildNetSuiteFulfillmentPayload = ({
       shipping.carrierType ||
       order?.shippingDetails?.carrierType ||
       "",
-    memo: `Shipped via COBRA (${order?.orderNumber || "N/A"})`,
+    memo: memo || `Shipped via COBRA (${order?.orderNumber || "N/A"})`,
     locationId,
   };
 };

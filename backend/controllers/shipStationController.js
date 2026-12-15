@@ -1546,26 +1546,33 @@ export const executeShipmentCreation = async (
         ? `Previous ShipStation shipment (${previousOrderNumber}) was cancelled; recreated as ${order.orderNumber} (pending).${tagNoteSuffix}`
         : `Pushed to fulfillment dashboard.${tagNoteSuffix}`;
 
-  let shipmentTracker = await Shipment.findOne({ order: order._id });
-  if (!shipmentTracker) {
-    shipmentTracker = new Shipment({
-      order: order._id,
-      division: divisionId,
-      currentStatus: "Shipment Created",
-      isShipmentCreated: true,
-      isLabelPurchased: false,
-      statusHistory: [{ status: "Shipment Created", notes: historyNote }],
-    });
-  } else {
-    shipmentTracker.isShipmentCreated = true;
-    shipmentTracker.isLabelPurchased = false;
-    shipmentTracker.currentStatus = "Shipment Created";
-    shipmentTracker.statusHistory.push({
-      status: "Shipment Created",
-      notes: historyNote,
-    });
+  try {
+    let shipmentTracker = await Shipment.findOne({ order: order._id });
+    if (!shipmentTracker) {
+      shipmentTracker = new Shipment({
+        order: order._id,
+        division: divisionId,
+        currentStatus: "Shipment Created",
+        isShipmentCreated: true,
+        isLabelPurchased: false,
+        statusHistory: [{ status: "Shipment Created", notes: historyNote }],
+      });
+    } else {
+      shipmentTracker.isShipmentCreated = true;
+      shipmentTracker.isLabelPurchased = false;
+      shipmentTracker.currentStatus = "Shipment Created";
+      shipmentTracker.statusHistory.push({
+        status: "Shipment Created",
+        notes: historyNote,
+      });
+    }
+    await shipmentTracker.save();
+  } catch (trackerErr) {
+    console.warn(
+      `[Shipment Tracker Warning] Order ${order.orderNumber}:`,
+      trackerErr.message,
+    );
   }
-  await shipmentTracker.save();
 
   return {
     shipment: processedShipment,
@@ -1600,6 +1607,7 @@ export const fetchCarriers = catchAsync(async (req, res, next) => {
       id: carrier.carrier_id,
       accountNumber: carrier.account_number,
       name: carrier.friendly_name,
+      nickname: carrier.nickname || "",
       services: carrier.services?.map((service) => ({
         code: service.service_code,
         name: service.name,
@@ -1904,6 +1912,7 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
         shipStationId: ssId,
         carrierCode: sc.carrier_code || matchedCobra?.carrierType || "",
         friendlyName: sc.friendly_name || displayName,
+        nickname: sc.nickname || "",
         accountName: displayName,
         accountNumber: sc.account_number || matchedCobra?.accountNumber || "",
         isCustomerCarrier: Boolean(customerCobra),
@@ -1961,6 +1970,7 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
         shipStationId: ssId,
         carrierCode: c.carrierType || "",
         friendlyName: c.accountName || c.carrierType || ssId,
+        nickname: c.nickname || "",
         accountName: c.accountName || c.carrierType || ssId,
         accountNumber: c.accountNumber || "",
         isCustomerCarrier: isCust,
@@ -1977,6 +1987,7 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
         shipStationId: entry.shipStationId,
         carrierType: entry.cobraCarrier?.carrierType || entry.carrierCode,
         friendlyName: entry.friendlyName,
+        nickname: entry.nickname || "",
         accountName: entry.accountName,
         accountNumber: entry.accountNumber,
         isCustomerCarrier: entry.isCustomerCarrier,
@@ -1991,6 +2002,7 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
         shipStationId: entry.shipStationId,
         carrierType: entry.carrierType,
         friendlyName: entry.friendlyName,
+        nickname: entry.nickname || "",
         accountName: entry.accountName,
         accountNumber: entry.accountNumber,
         isCustomerCarrier: entry.isCustomerCarrier,
@@ -2320,6 +2332,7 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
           r.carrier_friendly_name ||
           r.carrier_code ||
           "",
+        accountNickname: carrierMeta?.nickname || "",
         accountNumber: carrierMeta?.accountNumber || "",
         carrierCode: r.carrier_code || carrierMeta?.carrierCode || "",
         carrierFriendlyName:
@@ -2594,6 +2607,7 @@ export const fetchRatesWithShipmentId = catchAsync(async (req, res, next) => {
             cobraCarrierId: fp.cobraCarrierId || "",
             cobraCarrierType: fp.carrierType || "WWEX",
             accountName: fp.accountName,
+            accountNickname: fp.nickname || "",
             accountNumber: fp.shipStationId,
             carrierCode: scacOrCode,
             carrierFriendlyName: carrierName,
@@ -3002,6 +3016,7 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     totalBoxes,
     totalWeightOunces,
     processingFees,
+    netSuiteItems = null,
   } = req.body;
 
   const order = await Order.findById(orderId).populate("division customer");
@@ -3266,12 +3281,29 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
           labelResponse.ship_date || new Date().toISOString(),
         ).split("T")[0];
 
+        const nsLineItems =
+          Array.isArray(netSuiteItems) && netSuiteItems.length > 0
+            ? netSuiteItems
+            : (order.items || []).map((item) => ({
+                ...(item.orderLine !== undefined && item.orderLine !== null
+                  ? { orderLine: Number(item.orderLine) }
+                  : {}),
+                ...(item.netSuiteItemId
+                  ? { netSuiteItemId: String(item.netSuiteItemId) }
+                  : {}),
+                corporateSku: item.corporateSku || item.sku,
+                sku: item.sku,
+                quantity: Number(item.quantity) || 1,
+                itemReceive: true,
+              }));
+
         const nsResult = await executeNetSuiteOrderFulfillment(
           order.legacyNumber,
           {
             trackingNumber: primaryTrackingNumber,
             trackingNumbers: allTrackingNumbers,
             packages: netSuitePackages,
+            ...(nsLineItems.length > 0 ? { items: nsLineItems } : {}),
             totalWeightOunces:
               Number(totalWeightOunces) ||
               Number(totalWeight) ||
@@ -3288,7 +3320,7 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
         netSuiteSync.data = nsResult;
 
         shipmentTracker.statusHistory.push({
-          status: "NetSuite Synced",
+          status: "Label Purchased",
           notes: `NetSuite ${nsResult.tranId} marked Shipped (Tracking: ${allTrackingNumbers.join(", ")}).`,
         });
       } catch (nsError) {
@@ -3304,13 +3336,21 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
 
         netSuiteSync.error = nsErrMsg;
         shipmentTracker.statusHistory.push({
-          status: "NetSuite Sync Failed",
+          status: "Label Purchased",
           notes: `Label purchased, but NetSuite update failed: ${nsErrMsg}`,
         });
       }
     }
 
-    await shipmentTracker.save();
+    try {
+      await shipmentTracker.save();
+    } catch (trackerSaveErr) {
+      console.warn(
+        `[Shipment Tracker Warning] Order ${order.orderNumber}:`,
+        trackerSaveErr.message,
+      );
+    }
+
     lastBatchSyncAt = 0;
 
     let labelData = labelResponse.label_data || labelResponse.labelData;
@@ -3431,16 +3471,23 @@ export const voidOrderLabel = catchAsync(async (req, res, next) => {
     order.shipstationDetails.orderStatus = "pending";
     await order.save();
 
-    let shipmentTracker = await Shipment.findOne({ order: order._id });
-    if (shipmentTracker) {
-      shipmentTracker.isLabelPurchased = false;
-      shipmentTracker.currentStatus = "Label Voided";
-      shipmentTracker.shipStationLabelId = "";
-      shipmentTracker.statusHistory.push({
-        status: "Label Voided",
-        notes: "Label was manually voided.",
-      });
-      await shipmentTracker.save();
+    try {
+      const shipmentTracker = await Shipment.findOne({ order: order._id });
+      if (shipmentTracker) {
+        shipmentTracker.isLabelPurchased = false;
+        shipmentTracker.currentStatus = "Label Voided";
+        shipmentTracker.shipStationLabelId = "";
+        shipmentTracker.statusHistory.push({
+          status: "Label Voided",
+          notes: "Label was manually voided.",
+        });
+        await shipmentTracker.save();
+      }
+    } catch (trackerErr) {
+      console.warn(
+        `[Shipment Tracker Warning] Void label order ${order.orderNumber}:`,
+        trackerErr.message,
+      );
     }
 
     lastBatchSyncAt = 0;
@@ -3516,18 +3563,25 @@ export const cancelOrderShipment = catchAsync(async (req, res, next) => {
       }
     }
 
-    let shipmentTracker = await Shipment.findOne({ order: order._id });
-    if (shipmentTracker) {
-      shipmentTracker.isShipmentCreated = false;
-      shipmentTracker.isLabelPurchased = false;
-      shipmentTracker.currentStatus = "Shipment Cancelled";
-      shipmentTracker.shipStationLabelId = "";
-      shipmentTracker.statusHistory.push({
-        status: "Shipment Cancelled",
-        notes:
-          "Shipment cancelled in ShipStation; COBRA order status synced to Cancelled.",
-      });
-      await shipmentTracker.save();
+    try {
+      const shipmentTracker = await Shipment.findOne({ order: order._id });
+      if (shipmentTracker) {
+        shipmentTracker.isShipmentCreated = false;
+        shipmentTracker.isLabelPurchased = false;
+        shipmentTracker.currentStatus = "Shipment Cancelled";
+        shipmentTracker.shipStationLabelId = "";
+        shipmentTracker.statusHistory.push({
+          status: "Shipment Cancelled",
+          notes:
+            "Shipment cancelled in ShipStation; COBRA order status synced to Cancelled.",
+        });
+        await shipmentTracker.save();
+      }
+    } catch (trackerErr) {
+      console.warn(
+        `[Shipment Tracker Warning] Cancel shipment order ${order.orderNumber}:`,
+        trackerErr.message,
+      );
     }
 
     lastBatchSyncAt = 0;
@@ -3822,34 +3876,41 @@ export const bookOrderFreightShipment = catchAsync(async (req, res, next) => {
         updatedOrder = order;
 
         const divisionId = order.division?._id || order.division;
-        let tracker = await Shipment.findOne({ order: order._id });
         const historyNote = `LTL Freight booked (Freight ID: ${
           freightShipmentId || "N/A"
         }${bolNumber ? `, BOL: ${bolNumber}` : ""}${
           proNumber ? `, PRO: ${proNumber}` : ""
         }).`;
 
-        if (!tracker) {
-          tracker = new Shipment({
-            order: order._id,
-            division: divisionId,
-            shipStationLabelId: freightShipmentId,
-            currentStatus: "Label Purchased",
-            isShipmentCreated: true,
-            isLabelPurchased: true,
-            statusHistory: [{ status: "Freight Booked", notes: historyNote }],
-          });
-        } else {
-          tracker.isShipmentCreated = true;
-          tracker.isLabelPurchased = true;
-          tracker.currentStatus = "Label Purchased";
-          if (freightShipmentId) tracker.shipStationLabelId = freightShipmentId;
-          tracker.statusHistory.push({
-            status: "Freight Booked",
-            notes: historyNote,
-          });
+        try {
+          let tracker = await Shipment.findOne({ order: order._id });
+          if (!tracker) {
+            tracker = new Shipment({
+              order: order._id,
+              division: divisionId,
+              shipStationLabelId: freightShipmentId,
+              currentStatus: "Label Purchased",
+              isShipmentCreated: true,
+              isLabelPurchased: true,
+              statusHistory: [{ status: "Label Purchased", notes: historyNote }],
+            });
+          } else {
+            tracker.isShipmentCreated = true;
+            tracker.isLabelPurchased = true;
+            tracker.currentStatus = "Label Purchased";
+            if (freightShipmentId) tracker.shipStationLabelId = freightShipmentId;
+            tracker.statusHistory.push({
+              status: "Label Purchased",
+              notes: historyNote,
+            });
+          }
+          await tracker.save();
+        } catch (trackerErr) {
+          console.warn(
+            `[Shipment Tracker Warning] Book freight order ${order.orderNumber}:`,
+            trackerErr.message,
+          );
         }
-        await tracker.save();
         lastBatchSyncAt = 0;
       }
     }
@@ -3941,16 +4002,23 @@ export const cancelOrderFreightShipment = catchAsync(async (req, res, next) => {
       linkedOrder.shipstationDetails.orderStatus = "cancelled";
       await linkedOrder.save();
 
-      const tracker = await Shipment.findOne({ order: linkedOrder._id });
-      if (tracker) {
-        tracker.isLabelPurchased = false;
-        tracker.currentStatus = "Freight Cancelled";
-        tracker.shipStationLabelId = "";
-        tracker.statusHistory.push({
-          status: "Freight Cancelled",
-          notes: `LTL Freight shipment ${freightShipmentId} was cancelled in ShipStation.`,
-        });
-        await tracker.save();
+      try {
+        const tracker = await Shipment.findOne({ order: linkedOrder._id });
+        if (tracker) {
+          tracker.isLabelPurchased = false;
+          tracker.currentStatus = "Label Voided";
+          tracker.shipStationLabelId = "";
+          tracker.statusHistory.push({
+            status: "Label Voided",
+            notes: `LTL Freight shipment ${freightShipmentId} was cancelled in ShipStation.`,
+          });
+          await tracker.save();
+        }
+      } catch (trackerErr) {
+        console.warn(
+          `[Shipment Tracker Warning] Cancel freight order ${linkedOrder.orderNumber}:`,
+          trackerErr.message,
+        );
       }
       lastBatchSyncAt = 0;
     }
@@ -5186,7 +5254,7 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
         isLabelPurchased: false,
         statusHistory: [
           {
-            status: newSsId ? "Shipment Created" : "Order Split",
+            status: newSsId ? "Shipment Created" : "Shipment Created",
             notes: `Split from ${parentOrder.orderNumber}${
               newSsId ? ` (ShipStation ID: ${newSsId})` : ""
             }.${appliedDivisionTag ? ` [Tag: ${appliedDivisionTag}]` : ""}`,
@@ -5208,7 +5276,7 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
     const parentTracker = await Shipment.findOne({ order: parentOrder._id });
     if (parentTracker) {
       parentTracker.statusHistory.push({
-        status: "Shipment Split",
+        status: "Shipment Created",
         notes: `Shipment split into new order(s): ${childRefs}.`,
       });
       await parentTracker.save();

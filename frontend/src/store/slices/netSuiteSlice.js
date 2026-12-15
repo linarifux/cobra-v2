@@ -29,7 +29,6 @@ export const fetchNetSuiteRecords = createAsyncThunk(
       const cacheKey = `${recordType}:${query}`;
       const existingCache = getState().netsuite.pageCache[cacheKey];
 
-      // Serve directly from Redux cache in 0ms if not forcing refresh
       if (!forceRefresh && existingCache) {
         return { recordType, cacheKey, data: existingCache, fromCache: true };
       }
@@ -49,13 +48,12 @@ export const fetchNetSuiteRecords = createAsyncThunk(
   },
 );
 
-// Silent background prefetch for the next page (does not trigger loading spinners)
 export const prefetchNetSuiteRecords = createAsyncThunk(
   'netsuite/prefetchRecords',
   async ({ recordType, query = '' }, { getState }) => {
     const cacheKey = `${recordType}:${query}`;
     if (getState().netsuite.pageCache[cacheKey]) {
-      return null; // Already cached
+      return null;
     }
     const data = await netSuiteApi.getRecords(recordType, query);
     return { cacheKey, data };
@@ -118,6 +116,22 @@ export const updateNetSuiteRecord = createAsyncThunk(
   },
 );
 
+export const deleteNetSuiteRecord = createAsyncThunk(
+  'netsuite/deleteRecord',
+  async ({ recordType, id }, { rejectWithValue }) => {
+    try {
+      await netSuiteApi.deleteRecord(recordType, id);
+      return { recordType, id };
+    } catch (error) {
+      return rejectWithValue(
+        extractErrorMessage(error, 'Failed to delete NetSuite record'),
+      );
+    }
+  },
+);
+
+// --- ITEM FULFILLMENT CRUD THUNKS ---
+
 export const fulfillNetSuiteOrder = createAsyncThunk(
   'netsuite/fulfillOrder',
   async ({ orderIdOrTranId, fulfillmentPayload }, { rejectWithValue }) => {
@@ -135,15 +149,69 @@ export const fulfillNetSuiteOrder = createAsyncThunk(
   },
 );
 
-export const deleteNetSuiteRecord = createAsyncThunk(
-  'netsuite/deleteRecord',
-  async ({ recordType, id }, { rejectWithValue }) => {
+export const fetchNetSuiteOrderFulfillments = createAsyncThunk(
+  'netsuite/fetchOrderFulfillments',
+  async ({ orderIdOrTranId, forceRefresh = false }, { rejectWithValue }) => {
     try {
-      await netSuiteApi.deleteRecord(recordType, id);
-      return { recordType, id };
+      const data = await netSuiteApi.getOrderFulfillments(
+        orderIdOrTranId,
+        forceRefresh,
+      );
+      return {
+        orderKey: String(orderIdOrTranId),
+        netSuiteOrderId: data?.netSuiteOrderId
+          ? String(data.netSuiteOrderId)
+          : String(orderIdOrTranId),
+        fulfillments: Array.isArray(data?.fulfillments) ? data.fulfillments : [],
+      };
     } catch (error) {
       return rejectWithValue(
-        extractErrorMessage(error, 'Failed to delete NetSuite record'),
+        extractErrorMessage(error, 'Failed to fetch order fulfillments'),
+      );
+    }
+  },
+);
+
+export const fetchNetSuiteFulfillmentById = createAsyncThunk(
+  'netsuite/fetchFulfillmentById',
+  async ({ fulfillmentId, forceRefresh = false }, { rejectWithValue }) => {
+    try {
+      const data = await netSuiteApi.getFulfillmentById(
+        fulfillmentId,
+        forceRefresh,
+      );
+      return data;
+    } catch (error) {
+      return rejectWithValue(
+        extractErrorMessage(error, 'Failed to fetch Item Fulfillment'),
+      );
+    }
+  },
+);
+
+export const updateNetSuiteFulfillment = createAsyncThunk(
+  'netsuite/updateFulfillment',
+  async ({ fulfillmentId, orderId, payload }, { rejectWithValue }) => {
+    try {
+      const data = await netSuiteApi.updateFulfillment(fulfillmentId, payload);
+      return { fulfillmentId: String(fulfillmentId), orderId, payload, data };
+    } catch (error) {
+      return rejectWithValue(
+        extractErrorMessage(error, 'Failed to update Item Fulfillment'),
+      );
+    }
+  },
+);
+
+export const deleteNetSuiteFulfillment = createAsyncThunk(
+  'netsuite/deleteFulfillment',
+  async ({ fulfillmentId, orderId }, { rejectWithValue }) => {
+    try {
+      await netSuiteApi.deleteFulfillment(fulfillmentId);
+      return { fulfillmentId: String(fulfillmentId), orderId };
+    } catch (error) {
+      return rejectWithValue(
+        extractErrorMessage(error, 'Failed to delete Item Fulfillment'),
       );
     }
   },
@@ -156,13 +224,16 @@ export const deleteNetSuiteRecord = createAsyncThunk(
 const initialState = {
   recordsByRecordType: {},
   hasMoreByRecordType: {},
-  pageCache: {},          // Stores visited & prefetched pages by query key
-  recordDetailsCache: {}, // Stores full single-record details by ID
+  pageCache: {},
+  recordDetailsCache: {},
+  fulfillmentsByOrderId: {},
   selectedRecord: null,
+  selectedFulfillment: null,
   status: 'idle',
   error: null,
   fulfillmentStatus: 'idle',
   fulfillmentError: null,
+  fulfillmentsListStatus: 'idle',
 };
 
 const netSuiteSlice = createSlice({
@@ -175,6 +246,7 @@ const netSuiteSlice = createSlice({
     },
     clearSelectedRecord: (state) => {
       state.selectedRecord = null;
+      state.selectedFulfillment = null;
     },
     invalidateNetSuiteCache: (state) => {
       state.pageCache = {};
@@ -192,7 +264,6 @@ const netSuiteSlice = createSlice({
         const { recordType, query = '', forceRefresh = false } =
           action.meta.arg;
         const cacheKey = `${recordType}:${query}`;
-        // Only show loading spinner if page isn't already in Redux cache
         if (forceRefresh || !state.pageCache[cacheKey]) {
           state.status = 'loading';
         }
@@ -253,7 +324,7 @@ const netSuiteSlice = createSlice({
         }
       })
 
-      // --- Update Record (Handles 204 No Content / null response safely) ---
+      // --- Update Record ---
       .addCase(updateNetSuiteRecord.fulfilled, (state, action) => {
         const { recordType, id, payload, data } = action.payload;
         const cacheKey = `${recordType}:${id}`;
@@ -278,7 +349,20 @@ const netSuiteSlice = createSlice({
         }
       })
 
-      // --- Fulfill Order (Transform to Shipped Item Fulfillment) ---
+      // --- Delete Record ---
+      .addCase(deleteNetSuiteRecord.fulfilled, (state, action) => {
+        const { recordType, id } = action.payload;
+        state.pageCache = {};
+        delete state.recordDetailsCache[`${recordType}:${id}`];
+        if (state.recordsByRecordType[recordType]) {
+          state.recordsByRecordType[recordType] =
+            state.recordsByRecordType[recordType].filter(
+              (item) => String(item.id) !== String(id),
+            );
+        }
+      })
+
+      // --- Fulfill Order ---
       .addCase(fulfillNetSuiteOrder.pending, (state) => {
         state.fulfillmentStatus = 'loading';
         state.fulfillmentError = null;
@@ -287,14 +371,24 @@ const netSuiteSlice = createSlice({
         state.fulfillmentStatus = 'succeeded';
         state.pageCache = {};
 
-        const { netSuiteOrderId, tranId, trackingNumbers = [] } =
-          action.payload || {};
+        const {
+          netSuiteOrderId,
+          tranId,
+          shipStatus = 'C',
+          trackingNumbers = [],
+        } = action.payload || {};
 
         if (netSuiteOrderId) {
           delete state.recordDetailsCache[`orders:${netSuiteOrderId}`];
         }
 
-        // Optimistically update the order inside the cached orders list if loaded
+        const statusLabel =
+          shipStatus === 'A'
+            ? 'Picked'
+            : shipStatus === 'B'
+              ? 'Packed'
+              : 'Shipped';
+
         if (Array.isArray(state.recordsByRecordType.orders)) {
           state.recordsByRecordType.orders =
             state.recordsByRecordType.orders.map((order) => {
@@ -309,7 +403,7 @@ const netSuiteSlice = createSlice({
 
               return {
                 ...order,
-                status_name: 'Shipped',
+                status_name: statusLabel,
                 linkedtrackingnumberlist:
                   trackingNumbers.join(', ') || order.linkedtrackingnumberlist,
               };
@@ -322,17 +416,69 @@ const netSuiteSlice = createSlice({
           action.payload || 'Failed to sync fulfillment to NetSuite';
       })
 
-      // --- Delete Record ---
-      .addCase(deleteNetSuiteRecord.fulfilled, (state, action) => {
-        const { recordType, id } = action.payload;
-        state.pageCache = {};
-        delete state.recordDetailsCache[`${recordType}:${id}`];
-        if (state.recordsByRecordType[recordType]) {
-          state.recordsByRecordType[recordType] =
-            state.recordsByRecordType[recordType].filter(
-              (item) => String(item.id) !== String(id),
-            );
+      // --- Fetch Order Fulfillments ---
+      .addCase(fetchNetSuiteOrderFulfillments.pending, (state) => {
+        state.fulfillmentsListStatus = 'loading';
+      })
+      .addCase(fetchNetSuiteOrderFulfillments.fulfilled, (state, action) => {
+        state.fulfillmentsListStatus = 'succeeded';
+        const { orderKey, netSuiteOrderId, fulfillments } = action.payload;
+        state.fulfillmentsByOrderId[orderKey] = fulfillments;
+        if (netSuiteOrderId && netSuiteOrderId !== orderKey) {
+          state.fulfillmentsByOrderId[netSuiteOrderId] = fulfillments;
         }
+      })
+      .addCase(fetchNetSuiteOrderFulfillments.rejected, (state) => {
+        state.fulfillmentsListStatus = 'failed';
+      })
+
+      // --- Fetch Single Fulfillment ---
+      .addCase(fetchNetSuiteFulfillmentById.fulfilled, (state, action) => {
+        state.selectedFulfillment = action.payload;
+      })
+
+      // --- Update Fulfillment ---
+      .addCase(updateNetSuiteFulfillment.pending, (state) => {
+        state.fulfillmentStatus = 'loading';
+        state.fulfillmentError = null;
+      })
+      .addCase(updateNetSuiteFulfillment.fulfilled, (state, action) => {
+        state.fulfillmentStatus = 'succeeded';
+        state.pageCache = {};
+        const { orderId } = action.payload || {};
+        if (orderId) {
+          delete state.recordDetailsCache[`orders:${orderId}`];
+        }
+      })
+      .addCase(updateNetSuiteFulfillment.rejected, (state, action) => {
+        state.fulfillmentStatus = 'failed';
+        state.fulfillmentError =
+          action.payload || 'Failed to update Item Fulfillment';
+      })
+
+      // --- Delete Fulfillment ---
+      .addCase(deleteNetSuiteFulfillment.pending, (state) => {
+        state.fulfillmentStatus = 'loading';
+        state.fulfillmentError = null;
+      })
+      .addCase(deleteNetSuiteFulfillment.fulfilled, (state, action) => {
+        state.fulfillmentStatus = 'succeeded';
+        state.pageCache = {};
+        const { fulfillmentId, orderId } = action.payload || {};
+        if (orderId) {
+          delete state.recordDetailsCache[`orders:${orderId}`];
+          const existing = state.fulfillmentsByOrderId[String(orderId)];
+          if (Array.isArray(existing)) {
+            state.fulfillmentsByOrderId[String(orderId)] = existing.filter(
+              (f) => String(f.id) !== String(fulfillmentId),
+            );
+          }
+        }
+      })
+      .addCase(deleteNetSuiteFulfillment.rejected, (state, action) => {
+        state.fulfillmentStatus = 'failed';
+        state.fulfillmentError =
+          action.payload || 'Failed to delete Item Fulfillment';
       });
   },
 });

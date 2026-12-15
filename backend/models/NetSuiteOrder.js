@@ -11,6 +11,18 @@ const netSuiteOrderItemSchema = new mongoose.Schema({
   totalPrice: { type: Number, required: true } // Maps to: item.amount (Sales Order only)
 }, { _id: false });
 
+// Track NetSuite Item Fulfillments created from this Sales Order or Transfer Order
+const netSuiteFulfillmentSchema = new mongoose.Schema({
+  fulfillmentId: { type: String, required: true },
+  tranId: { type: String, default: '' },
+  shipStatus: { type: String, enum: ['A', 'B', 'C'], default: 'C' }, // A=Picked, B=Packed, C=Shipped
+  trackingNumbers: [{ type: String }],
+  shippingCost: { type: Number, default: 0 },
+  shipDate: { type: Date },
+  memo: { type: String, default: '' },
+  createdAt: { type: Date, default: Date.now }
+}, { _id: false });
+
 const netSuiteOrderSchema = new mongoose.Schema(
   {
     // Maps to: tranId (e.g. SO16305425 or TO115071)
@@ -34,7 +46,7 @@ const netSuiteOrderSchema = new mongoose.Schema(
       unique: true,
       index: true
     },
-    // NEW: Distinguish between NetSuite's 'salesOrder' and 'transferOrder'
+    // Distinguish between NetSuite's 'salesOrder' and 'transferOrder'
     netSuiteRecordType: {
       type: String,
       enum: ['salesOrder', 'transferOrder'],
@@ -55,13 +67,13 @@ const netSuiteOrderSchema = new mongoose.Schema(
     user: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
-      required: false 
+      required: false
     },
     // Scope this order to a specific division
     division: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Division',
-      required: false // May be populated later based on locationId logic
+      required: false
     },
     // COBRA Status Pipeline
     status: {
@@ -76,7 +88,6 @@ const netSuiteOrderSchema = new mongoose.Schema(
     },
     orderType: {
       type: String,
-      // Added 'TRANSFER' to support Transfer Orders
       enum: ['WEBORD', 'PRODUCTION', 'SCRAP', 'TRADESHOW', 'TRANSFER'],
       default: 'WEBORD'
     },
@@ -86,14 +97,14 @@ const netSuiteOrderSchema = new mongoose.Schema(
       required: false
     },
     items: [netSuiteOrderItemSchema],
-    
+
     // Maps to: subtotal
     subtotal: {
       type: Number,
       required: true,
       default: 0
     },
-    
+
     // Maps to: total (Grand Total)
     totalAmount: {
       type: Number,
@@ -114,26 +125,24 @@ const netSuiteOrderSchema = new mongoose.Schema(
     },
 
     // --- Order Lifecycle Timestamps ---
-    // Maps to: createdDate
     orderDate: { type: Date },
-    shipmentCreatedAt: { type: Date }, 
-    // Maps to: actualShipDate
-    shippedAt: { type: Date }, 
-    deliveredAt: { type: Date }, 
-    cancelledAt: { type: Date }, 
+    shipmentCreatedAt: { type: Date },
+    shippedAt: { type: Date },
+    deliveredAt: { type: Date },
+    cancelledAt: { type: Date },
 
     // Maps to: shippingAddress payload
     shippingAddress: {
       companyName: { type: String, default: '' },
-      recipientName: { type: String, required: false }, // Maps to: addressee
-      email: { type: String, required: false }, // Maps to: email
-      phone: { type: String, required: false }, // Maps to: shippingAddress.addrPhone
-      line1: { type: String, required: false }, // Maps to: addr1
-      line2: { type: String, default: '' }, // Maps to: addr2
-      city: { type: String, required: false }, // Maps to: city
-      state: { type: String, required: false }, // Maps to: state
-      zip: { type: String, required: false }, // Maps to: zip
-      country: { type: String, default: 'US' } // Maps to: country.refName
+      recipientName: { type: String, required: false },
+      email: { type: String, required: false },
+      phone: { type: String, required: false },
+      line1: { type: String, required: false },
+      line2: { type: String, default: '' },
+      city: { type: String, required: false },
+      state: { type: String, required: false },
+      zip: { type: String, required: false },
+      country: { type: String, default: 'US' }
     },
 
     // Comprehensive Order Processing Fees Breakdown (COBRA Logic)
@@ -153,12 +162,12 @@ const netSuiteOrderSchema = new mongoose.Schema(
     // Integration with the Carrier module
     shippingDetails: {
       carrierId: { type: mongoose.Schema.Types.ObjectId, ref: 'Carrier' },
-      carrierType: { type: String }, 
-      serviceCode: { type: String }, // Maps to: shipMethod.refName
-      trackingNumber: { type: String, default: '' }, // Maps to: linkedTrackingNumbers
-      shippingCost: { type: Number, default: 0 }, // Maps to: shippingCost
+      carrierType: { type: String },
+      serviceCode: { type: String },
+      trackingNumber: { type: String, default: '' },
+      shippingCost: { type: Number, default: 0 },
       cartoons: { type: Number, default: 0 },
-      pallets: { type: Number, default: 0 }, 
+      pallets: { type: Number, default: 0 },
       totalBoxes: { type: Number, default: 0 },
       manuallyAdjustedWeightOunces: { type: Number, default: 0 },
       totalWeightOunces: { type: Number, default: 0 },
@@ -182,14 +191,20 @@ const netSuiteOrderSchema = new mongoose.Schema(
       orderKey: { type: String },
       orderStatus: { type: String },
       externalShipmentId: { type: String }
-    }
+    },
+    // NetSuite Item Fulfillment Tracking
+    latestFulfillmentId: {
+      type: String,
+      default: null
+    },
+    itemFulfillments: [netSuiteFulfillmentSchema]
   },
-  { 
-    timestamps: true 
+  {
+    timestamps: true
   }
 );
 
-netSuiteOrderSchema.pre('save', function() {
+netSuiteOrderSchema.pre('save', function () {
   // 1. Calculate Product Subtotal
   if (this.items && this.items.length > 0) {
     this.subtotal = this.items.reduce((acc, item) => acc + (item.quantity * item.unitPrice), 0);
@@ -197,7 +212,7 @@ netSuiteOrderSchema.pre('save', function() {
 
   // 2. Auto-calculate Grand Total for Processing Fees
   if (this.processingFees) {
-    this.processingFees.totalProcessingFee = 
+    this.processingFees.totalProcessingFee =
       (this.processingFees.baseFee || 0) +
       (this.processingFees.weightSurcharge || 0) +
       (this.processingFees.lineItemSurcharge || 0) +
@@ -227,8 +242,8 @@ netSuiteOrderSchema.pre('save', function() {
 });
 
 // INDEXING FOR PERFORMANCE
-netSuiteOrderSchema.index({ netSuiteId: 1 });
 netSuiteOrderSchema.index({ customer: 1, division: 1, status: 1 });
 netSuiteOrderSchema.index({ user: 1 });
+netSuiteOrderSchema.index({ latestFulfillmentId: 1 });
 
 export default mongoose.model('NetSuiteOrder', netSuiteOrderSchema);

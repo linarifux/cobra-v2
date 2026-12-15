@@ -142,7 +142,6 @@ export default function NetSuiteOrderDetail() {
 
       let fetchedRecord = null;
 
-      // Fetch latest data for all dependencies in parallel within one loading cycle
       await Promise.allSettled([
         dispatch(
           fetchNetSuiteRecordById({
@@ -165,7 +164,6 @@ export default function NetSuiteOrderDetail() {
 
       if (isCancelled) return;
 
-      // Prefer the freshly returned record, falling back to latest Redux store state
       const latestState = store.getState();
       const freshRecord =
         fetchedRecord ||
@@ -196,7 +194,6 @@ export default function NetSuiteOrderDetail() {
         latestState.carriers?.freightProviders || [],
       );
 
-      // Resolve COBRA SKU, name, weight, and unitCost before first render
       const resolvedItems = await Promise.all(
         mapped.items.map(async (item) => {
           if (item.mappedViaApi) {
@@ -239,7 +236,8 @@ export default function NetSuiteOrderDetail() {
               return {
                 ...item,
                 sku: invRecord.sku || item.sku,
-                corporateSku: invRecord.corporateSku || lookupSku,
+                corporateSku:
+                  item.corporateSku || invRecord.corporateSku || lookupSku,
                 name: invRecord.itemName || invRecord.name || item.name,
                 price: isFreshTransfer ? 0 : resolvedUnitCost,
                 weight: invRecord.weight ?? item.weight,
@@ -458,7 +456,6 @@ export default function NetSuiteOrderDetail() {
           ),
         ).unwrap();
 
-        // Safeguard if POST /orders defaults initial status to "New"
         if (created?._id && created.status !== "Picked") {
           created = await dispatch(
             updateOrder({
@@ -541,6 +538,7 @@ export default function NetSuiteOrderDetail() {
     return (
       <NetSuiteOrderLoader
         isProcessing={isProcessing}
+        action="loading"
         message="Loading NetSuite Order..."
       />
     );
@@ -592,6 +590,7 @@ export default function NetSuiteOrderDetail() {
             orderSource={mockCurrentOrder.orderSource}
             customerName={mockCurrentOrder.customer?.customerName}
             divisionName={mockCurrentOrder.division?.divisionName}
+            recordType={isTransfer ? "transferOrder" : "salesOrder"}
           />
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
