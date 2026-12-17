@@ -12,6 +12,9 @@ import {
   Search,
   Loader2,
   Ruler,
+  Copy,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { toast } from 'sonner';
@@ -22,6 +25,9 @@ const normalizeSsId = (id) =>
   String(id || '')
     .trim()
     .replace(/^se-/i, '');
+
+const generatePkgLocalId = () =>
+  `pkg_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 
 const formatServiceCodeLabel = (code) => {
   if (!code) return '';
@@ -383,14 +389,21 @@ export default function ShippingPanel({
     shipping.packageType || primaryPkg.packageCode,
   );
 
-  const [modalLbs, setModalLbs] = useState(0);
-  const [modalOz, setModalOz] = useState(0);
-  const [modalBoxes, setModalBoxes] = useState(0);
+  const [modalPackages, setModalPackages] = useState([]);
   const [modalCartons, setModalCartons] = useState(0);
   const [modalPallets, setModalPallets] = useState(0);
-  const [modalLength, setModalLength] = useState(0);
-  const [modalWidth, setModalWidth] = useState(0);
-  const [modalHeight, setModalHeight] = useState(0);
+
+  const modalTotalOz = useMemo(
+    () =>
+      modalPackages.reduce(
+        (sum, pkg) =>
+          sum + Math.max(0, Number(pkg.lbs) || 0) * 16 + Math.max(0, Number(pkg.oz) || 0),
+        0,
+      ),
+    [modalPackages],
+  );
+  const modalTotalLbs = Math.floor(modalTotalOz / 16);
+  const modalRemOz = Math.round(modalTotalOz % 16);
 
   useEffect(() => {
     if (isMetricsModalOpen) {
@@ -404,32 +417,112 @@ export default function ShippingPanel({
   }, [isMetricsModalOpen, isRatesModalOpen]);
 
   const handleOpenMetricsModal = () => {
-    setModalLbs(displayLbs);
-    setModalOz(displayOz);
-    setModalBoxes(displayBoxes);
+    const initialPkgs =
+      Array.isArray(packages) && packages.length > 0
+        ? packages.map((p) => {
+            const totalOz = Number(p.weightInOunces) || 0;
+            return {
+              id: p.id || generatePkgLocalId(),
+              packageCode: p.packageCode || 'package',
+              lbs: Math.floor(totalOz / 16),
+              oz: Math.round(totalOz % 16),
+              length: Number(p.length) || 0,
+              width: Number(p.width) || 0,
+              height: Number(p.height) || 0,
+            };
+          })
+        : [
+            {
+              id: generatePkgLocalId(),
+              packageCode: 'package',
+              lbs: displayLbs,
+              oz: displayOz,
+              length: displayLength || 10,
+              width: displayWidth || 10,
+              height: displayHeight || 10,
+            },
+          ];
+
+    setModalPackages(initialPkgs);
     setModalCartons(cartoonsCount || 0);
     setModalPallets(palletsCount || 0);
-    setModalLength(displayLength);
-    setModalWidth(displayWidth);
-    setModalHeight(displayHeight);
     setIsMetricsModalOpen(true);
+  };
+
+  const handleUpdateModalPkg = (pkgId, field, value) => {
+    setModalPackages((prev) =>
+      prev.map((pkg) => (pkg.id === pkgId ? { ...pkg, [field]: value } : pkg)),
+    );
+  };
+
+  const handleDuplicateModalPkg = (pkg) => {
+    const copy = {
+      ...pkg,
+      id: generatePkgLocalId(),
+    };
+    setModalPackages((prev) => {
+      const idx = prev.findIndex((p) => p.id === pkg.id);
+      if (idx === -1) return [...prev, copy];
+      const next = [...prev];
+      next.splice(idx + 1, 0, copy);
+      return next;
+    });
+  };
+
+  const handleAddModalPkg = () => {
+    const last = modalPackages[modalPackages.length - 1] || {};
+    setModalPackages((prev) => [
+      ...prev,
+      {
+        id: generatePkgLocalId(),
+        packageCode: last.packageCode || 'package',
+        lbs: 1,
+        oz: 0,
+        length: Number(last.length) || 10,
+        width: Number(last.width) || 10,
+        height: Number(last.height) || 10,
+      },
+    ]);
+  };
+
+  const handleRemoveModalPkg = (pkgId) => {
+    setModalPackages((prev) =>
+      prev.length <= 1 ? prev : prev.filter((pkg) => pkg.id !== pkgId),
+    );
   };
 
   const handleSaveMetrics = async () => {
     setIsSavingMetrics(true);
     try {
-      const newTotalOz = Number(modalLbs) * 16 + Number(modalOz);
-      const newDimensions = {
-        length: Math.max(0, Number(modalLength) || 0),
-        width: Math.max(0, Number(modalWidth) || 0),
-        height: Math.max(0, Number(modalHeight) || 0),
-      };
+      const normalizedPackages = modalPackages.map((p) => {
+        const wOz = Math.max(0, Number(p.lbs) || 0) * 16 + Math.max(0, Number(p.oz) || 0);
+        return {
+          id: p.id || generatePkgLocalId(),
+          packageCode: p.packageCode || 'package',
+          weightInOunces: Number((wOz > 0 ? wOz : 16).toFixed(2)),
+          length: Math.max(0, Number(p.length) || 0),
+          width: Math.max(0, Number(p.width) || 0),
+          height: Math.max(0, Number(p.height) || 0),
+        };
+      });
+
+      const newTotalOz = normalizedPackages.reduce(
+        (sum, p) => sum + p.weightInOunces,
+        0,
+      );
+      const firstPkg = normalizedPackages[0] || { length: 0, width: 0, height: 0 };
+
       await handleDirectSaveMetrics(
-        newTotalOz,
-        Number(modalBoxes),
+        Number(newTotalOz.toFixed(2)),
+        normalizedPackages.length,
         Number(modalCartons),
         Number(modalPallets),
-        newDimensions,
+        {
+          length: firstPkg.length,
+          width: firstPkg.width,
+          height: firstPkg.height,
+        },
+        normalizedPackages,
       );
       setIsMetricsModalOpen(false);
     } catch (err) {
@@ -539,16 +632,17 @@ export default function ShippingPanel({
             animate={{ scale: 1, opacity: 1, y: 0 }}
             exit={{ scale: 0.95, opacity: 0, y: 10 }}
             transition={{ type: 'spring', duration: 0.4 }}
-            className="relative w-full max-w-md bg-white/95 backdrop-blur-2xl border border-white/50 p-6 sm:p-8 rounded-[2rem] shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar"
+            className="relative w-full max-w-lg bg-white/95 backdrop-blur-2xl border border-white/50 p-6 sm:p-8 rounded-[2rem] shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar"
           >
-            <div className="flex justify-between items-center mb-6 border-b border-slate-100 pb-4">
+            <div className="flex justify-between items-center mb-5 border-b border-slate-100 pb-4">
               <div>
                 <h2 className="text-xl font-black text-slate-900 tracking-tight flex items-center gap-2">
                   <Weight size={20} className="text-brand-gold" /> Edit Metrics
                 </h2>
-                <div className="flex items-center gap-2 mt-1">
+                <div className="flex items-center gap-2 mt-1 flex-wrap">
                   <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
-                    Update logistics data manually
+                    Total: {modalTotalLbs} lb {modalRemOz} oz · {modalPackages.length}{' '}
+                    {modalPackages.length === 1 ? 'Box' : 'Boxes'}
                   </p>
                   {manuallyAdjustedWeightOunces !== 0 && (
                     <span
@@ -574,96 +668,143 @@ export default function ShippingPanel({
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-4 mb-6">
-              <div className="col-span-1">
-                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
-                  Total Weight (Lbs)
+            {/* Dynamic Boxes / Parcels List */}
+            <div className="space-y-3 mb-5">
+              <div className="flex items-center justify-between">
+                <label className="text-[10px] font-black uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                  <Ruler size={12} className="text-brand-gold" /> Boxes / Parcels (
+                  {modalPackages.length})
                 </label>
-                <input
-                  type="number"
-                  min="0"
+                <button
+                  type="button"
                   disabled={isSavingMetrics}
-                  className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
-                  value={modalLbs}
-                  onChange={(e) => setModalLbs(e.target.value)}
-                />
+                  onClick={handleAddModalPkg}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-brand-gold text-[10px] font-black uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <Plus size={11} /> Add Box
+                </button>
               </div>
 
-              <div className="col-span-1">
-                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
-                  Total Weight (Oz)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  max="15"
-                  step="1"
-                  disabled={isSavingMetrics}
-                  className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
-                  value={modalOz}
-                  onKeyDown={(e) => {
-                    if (['.', 'e', 'E', '+', '-'].includes(e.key)) e.preventDefault();
-                  }}
-                  onChange={(e) => {
-                    let val = parseInt(e.target.value, 10);
-                    if (isNaN(val)) val = 0;
-                    if (val > 15) val = 15;
-                    if (val < 0) val = 0;
-                    setModalOz(val);
-                  }}
-                />
-              </div>
-
-              <div className="col-span-2 border-t border-slate-100 pt-4">
-                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 flex items-center gap-1.5">
-                  <Ruler size={12} className="text-brand-gold" /> Package Dimensions (L × W × H in)
-                </label>
-                <div className="grid grid-cols-3 gap-2.5">
-                  {[
-                    { label: 'L', val: modalLength, setter: setModalLength },
-                    { label: 'W', val: modalWidth, setter: setModalWidth },
-                    { label: 'H', val: modalHeight, setter: setModalHeight },
-                  ].map(({ label, val, setter }) => (
-                    <div
-                      key={label}
-                      className="flex items-center bg-slate-50 border border-slate-200 rounded-xl focus-within:border-brand-gold focus-within:ring-2 focus-within:ring-brand-gold/20 overflow-hidden transition-all"
-                    >
-                      <span className="text-[10px] font-black text-slate-400 pl-2.5 select-none">
-                        {label}
+              <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-1 custom-scrollbar">
+                {modalPackages.map((pkg, idx) => (
+                  <div
+                    key={pkg.id}
+                    className="p-3.5 bg-slate-50/90 border border-slate-200/80 rounded-2xl space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-black uppercase tracking-widest text-slate-700">
+                        Box #{idx + 1}
                       </span>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        disabled={isSavingMetrics}
-                        value={val}
-                        onChange={(e) => setter(e.target.value)}
-                        className="w-full min-w-0 bg-transparent px-1.5 py-2.5 text-sm font-bold text-slate-900 outline-none text-center disabled:opacity-50"
-                        placeholder="0"
-                      />
-                      <span className="text-[10px] font-bold text-slate-400 pr-2.5 select-none">
-                        in
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isSavingMetrics}
+                          onClick={() => handleDuplicateModalPkg(pkg)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 text-slate-600 hover:text-amber-700 text-[9px] font-black uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer"
+                          title="Duplicate this box's weight and dimensions"
+                        >
+                          <Copy size={10} /> Duplicate
+                        </button>
+                        {modalPackages.length > 1 && (
+                          <button
+                            type="button"
+                            disabled={isSavingMetrics}
+                            onClick={() => handleRemoveModalPkg(pkg.id)}
+                            className="p-1 rounded-lg bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-200 text-slate-400 hover:text-rose-600 transition-colors disabled:opacity-50 cursor-pointer"
+                            title="Remove this box"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  ))}
-                </div>
-              </div>
 
-              <div className="col-span-2 border-t border-slate-100 pt-4">
-                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
-                  Total Boxes / Parcels
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  disabled={isSavingMetrics}
-                  className="w-full bg-slate-50 border border-slate-200 p-3 rounded-xl text-sm font-bold text-slate-900 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 outline-none transition-all disabled:opacity-50"
-                  value={modalBoxes}
-                  onChange={(e) => setModalBoxes(e.target.value)}
-                />
-              </div>
+                    {/* Weight (Lbs / Oz) */}
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="flex items-center bg-white border border-slate-200 rounded-xl focus-within:border-brand-gold focus-within:ring-2 focus-within:ring-brand-gold/20 overflow-hidden transition-all">
+                        <input
+                          type="number"
+                          min="0"
+                          disabled={isSavingMetrics}
+                          value={pkg.lbs}
+                          onChange={(e) =>
+                            handleUpdateModalPkg(pkg.id, 'lbs', e.target.value)
+                          }
+                          className="w-full min-w-0 bg-transparent px-2.5 py-2 text-xs font-bold text-slate-900 outline-none text-center disabled:opacity-50"
+                          placeholder="0"
+                        />
+                        <span className="text-[10px] font-black text-slate-400 pr-2.5 select-none">
+                          lb
+                        </span>
+                      </div>
 
-              <div className="col-span-1">
+                      <div className="flex items-center bg-white border border-slate-200 rounded-xl focus-within:border-brand-gold focus-within:ring-2 focus-within:ring-brand-gold/20 overflow-hidden transition-all">
+                        <input
+                          type="number"
+                          min="0"
+                          max="15"
+                          step="1"
+                          disabled={isSavingMetrics}
+                          value={pkg.oz}
+                          onKeyDown={(e) => {
+                            if (['.', 'e', 'E', '+', '-'].includes(e.key)) e.preventDefault();
+                          }}
+                          onChange={(e) => {
+                            let val = parseInt(e.target.value, 10);
+                            if (isNaN(val)) val = 0;
+                            if (val > 15) val = 15;
+                            if (val < 0) val = 0;
+                            handleUpdateModalPkg(pkg.id, 'oz', val);
+                          }}
+                          className="w-full min-w-0 bg-transparent px-2.5 py-2 text-xs font-bold text-slate-900 outline-none text-center disabled:opacity-50"
+                          placeholder="0"
+                        />
+                        <span className="text-[10px] font-black text-slate-400 pr-2.5 select-none">
+                          oz
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Dimensions (L x W x H in) */}
+                    <div className="grid grid-cols-3 gap-2">
+                      {[
+                        { label: 'L', field: 'length' },
+                        { label: 'W', field: 'width' },
+                        { label: 'H', field: 'height' },
+                      ].map(({ label, field }) => (
+                        <div
+                          key={field}
+                          className="flex items-center bg-white border border-slate-200 rounded-xl focus-within:border-brand-gold focus-within:ring-2 focus-within:ring-brand-gold/20 overflow-hidden transition-all"
+                        >
+                          <span className="text-[10px] font-black text-slate-400 pl-2 select-none">
+                            {label}
+                          </span>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            disabled={isSavingMetrics}
+                            value={pkg[field]}
+                            onChange={(e) =>
+                              handleUpdateModalPkg(pkg.id, field, e.target.value)
+                            }
+                            className="w-full min-w-0 bg-transparent px-1 py-2 text-xs font-bold text-slate-900 outline-none text-center disabled:opacity-50"
+                            placeholder="0"
+                          />
+                          <span className="text-[9px] font-bold text-slate-400 pr-2 select-none">
+                            in
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Cartons & Pallets */}
+            <div className="grid grid-cols-2 gap-4 mb-6 pt-4 border-t border-slate-100">
+              <div>
                 <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
                   Cartons
                 </label>
@@ -677,7 +818,7 @@ export default function ShippingPanel({
                 />
               </div>
 
-              <div className="col-span-1">
+              <div>
                 <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 mb-1.5 block">
                   Pallets
                 </label>
@@ -1003,6 +1144,11 @@ export default function ShippingPanel({
               </span>
               <span className="font-mono font-black text-slate-700">
                 {displayLength} × {displayWidth} × {displayHeight} in
+                {displayBoxes > 1 && (
+                  <span className="text-slate-400 font-sans ml-1">
+                    (+{displayBoxes - 1} more)
+                  </span>
+                )}
               </span>
             </div>
           )}

@@ -158,6 +158,12 @@ const normalizeSsAccountId = (id) =>
     .replace(/^se-/i, '')
     .toLowerCase();
 
+const ensureSePrefix = (id) => {
+  const cleaned = String(id || '').trim();
+  if (!cleaned) return '';
+  return /^se-/i.test(cleaned) ? cleaned : `se-${cleaned}`;
+};
+
 const formatShortDate = (dateValue) => {
   if (!dateValue) return '';
   const d = new Date(dateValue);
@@ -391,14 +397,13 @@ export default function CarrierTab({ division }) {
     ingest(ssLiveFreightProviders);
     ingest(sliceLiveFreightProviders);
 
-    // Also include any explicit LTL/WWE accounts surfaced inside /shipstation/carriers
     ssCarriers.forEach((sc) => {
       if (isExplicitFreightAccount(sc?.code, sc?.name)) {
         ingest([
           {
             freight_provider_account_id: sc.id,
             freight_provider_code: sc.code || 'WWEX',
-            nickname: sc.name,
+            nickname: sc.nickname || sc.name,
           },
         ]);
       }
@@ -450,33 +455,32 @@ export default function CarrierTab({ division }) {
       );
   }, [divisionFreightProviders]);
 
-  // Match a DB carrier doc for a given ShipStation platform.
+  // Match a DB carrier doc strictly by normalized shipStationId (prevents wrong-account collisions)
   const findDivisionCarrierForPlatform = (platform) => {
     if (!platform) return null;
+    const normPlatId = normalizeSsAccountId(platform.id);
+    if (!normPlatId) return null;
     return (
       divisionCarriers.find(
-        (c) => c.shipStationId && String(c.shipStationId) === String(platform.id),
-      ) ||
-      divisionCarriers.find(
-        (c) =>
-          String(c.carrierType || '').toLowerCase() ===
-          String(platform.code || '').toLowerCase(),
-      ) ||
-      null
+        (c) => normalizeSsAccountId(c.shipStationId) === normPlatId,
+      ) || null
     );
   };
 
-  // Match a live ShipStation platform for a given DB carrier doc
-  const findPlatformForDivisionCarrier = (config) =>
-    ssCarriers.find(
-      (p) =>
-        (config.shipStationId &&
-          String(p.id) === String(config.shipStationId)) ||
-        String(p.code || '').toLowerCase() ===
-          String(config.carrierType || '').toLowerCase(),
-    );
+  // Match a live ShipStation platform strictly by normalized shipStationId first
+  const findPlatformForDivisionCarrier = (config) => {
+    if (!config) return null;
+    const normCfgId = normalizeSsAccountId(config.shipStationId);
+    if (normCfgId) {
+      const exactById = ssCarriers.find(
+        (p) => normalizeSsAccountId(p.id) === normCfgId,
+      );
+      if (exactById) return exactById;
+    }
+    return null;
+  };
 
-  // Available ShipStation parcel carriers not currently active as the exact same ShipStation account on this division
+  // Available ShipStation parcel carriers not currently active on this division
   const availableParcelCarriers = useMemo(() => {
     const query = catalogSearch.trim().toLowerCase();
     return ssCarriers
@@ -484,19 +488,12 @@ export default function CarrierTab({ division }) {
       .map((platform) => {
         const existingDoc = findDivisionCarrierForPlatform(platform);
         const isExactActiveMatch =
-          Boolean(existingDoc) &&
-          existingDoc.isActive === true &&
-          String(existingDoc.shipStationId || '') === String(platform.id || '');
-        const replacesActiveSameType =
-          Boolean(existingDoc) &&
-          existingDoc.isActive === true &&
-          String(existingDoc.shipStationId || '') !== String(platform.id || '');
+          Boolean(existingDoc) && existingDoc.isActive === true;
 
         return {
           platform,
           existingDoc,
           isExactActiveMatch,
-          replacesActiveSameType,
         };
       })
       .filter(({ isExactActiveMatch }) => !isExactActiveMatch)
@@ -504,8 +501,10 @@ export default function CarrierTab({ division }) {
         if (!query) return true;
         return (
           String(platform.name || '').toLowerCase().includes(query) ||
+          String(platform.nickname || '').toLowerCase().includes(query) ||
           String(platform.code || '').toLowerCase().includes(query) ||
-          String(platform.accountNumber || '').toLowerCase().includes(query)
+          String(platform.accountNumber || '').toLowerCase().includes(query) ||
+          String(platform.id || '').toLowerCase().includes(query)
         );
       });
   }, [ssCarriers, divisionCarriers, catalogSearch]);
@@ -591,16 +590,16 @@ export default function CarrierTab({ division }) {
               isActive: Boolean(s.isActive),
             }));
 
-    const isSwitchingAccount =
-      Boolean(resolvedDoc) &&
-      String(resolvedDoc.shipStationId || '') !== String(platform.id || '');
+    const platformLabel =
+      platform.nickname ||
+      platform.name ||
+      String(platform.code || '').toUpperCase();
 
     setFormData({
       _id: resolvedDoc?._id || null,
-      accountName:
-        !isSwitchingAccount && resolvedDoc?.accountName
-          ? resolvedDoc.accountName
-          : `${division?.divisionName || 'Division'} - ${platform.name}`,
+      accountName: resolvedDoc?.accountName
+        ? resolvedDoc.accountName
+        : `${division?.divisionName || 'Division'} - ${platformLabel}`,
       orderOfServices:
         resolvedDoc?.orderOfServices !== undefined &&
         resolvedDoc?.orderOfServices !== null
@@ -616,18 +615,29 @@ export default function CarrierTab({ division }) {
   };
 
   const openManageActiveCarrier = (config) => {
-    const matchedPlatform = findPlatformForDivisionCarrier(config) || {
-      id: config.shipStationId || '',
-      code: config.carrierType,
-      name: config.accountName || String(config.carrierType || '').toUpperCase(),
-      accountNumber: config.accountNumber || '',
-      services: (config.enabledServices || []).map((s) => ({
-        code: s.serviceCode,
-        name: s.serviceName || s.serviceCode,
-      })),
-    };
+    const liveMatch = findPlatformForDivisionCarrier(config);
+    const resolvedPlatform = liveMatch
+      ? {
+          ...liveMatch,
+          accountNumber:
+            liveMatch.accountNumber || config.accountNumber || '',
+          nickname: liveMatch.nickname || config.nickname || '',
+        }
+      : {
+          id: ensureSePrefix(config.shipStationId),
+          code: config.carrierType,
+          name:
+            config.accountName ||
+            String(config.carrierType || '').toUpperCase(),
+          nickname: config.nickname || '',
+          accountNumber: config.accountNumber || '',
+          services: (config.enabledServices || []).map((s) => ({
+            code: s.serviceCode,
+            name: s.serviceName || s.serviceCode,
+          })),
+        };
 
-    openConfigurePanel(matchedPlatform, config, false);
+    openConfigurePanel(resolvedPlatform, config, false);
   };
 
   // --- Open Configuration Panel for Freight Provider ---
@@ -714,11 +724,13 @@ export default function CarrierTab({ division }) {
       });
     }
 
-    const shipStationId = String(selectedPlatform?.id || '').trim();
+    const shipStationId = ensureSePrefix(selectedPlatform?.id);
     const carrierType = String(selectedPlatform?.code || '').trim();
 
     if (!shipStationId || !carrierType) {
-      return toast.error('Selected ShipStation carrier is missing required ID or carrier code.');
+      return toast.error(
+        'Selected ShipStation carrier is missing required ID or carrier code.',
+      );
     }
 
     setIsSubmitting(true);
@@ -728,6 +740,7 @@ export default function CarrierTab({ division }) {
       shipStationId,
       carrierType,
       accountName: formData.accountName.trim(),
+      nickname: String(selectedPlatform?.nickname || '').trim(),
       accountNumber: String(selectedPlatform?.accountNumber || '').trim(),
       orderOfServices: Number.isFinite(Number(formData.orderOfServices))
         ? Number(formData.orderOfServices)
@@ -765,8 +778,8 @@ export default function CarrierTab({ division }) {
       toast.promise(actionPromise, {
         loading: 'Saving carrier configuration...',
         success: formData.isActive
-          ? `${selectedPlatform.name} integration saved!`
-          : `${selectedPlatform.name} disabled for ${division?.divisionName}.`,
+          ? `${formData.accountName.trim()} integration saved!`
+          : `${formData.accountName.trim()} disabled for ${division?.divisionName}.`,
         error: (err) => extractErrorMessage(err),
       });
 
@@ -787,7 +800,9 @@ export default function CarrierTab({ division }) {
     e.preventDefault();
     if (!division?._id) return toast.error('Missing division context.');
 
-    const providerCode = String(connectFreightData.freight_provider_code || '').trim();
+    const providerCode = String(
+      connectFreightData.freight_provider_code || '',
+    ).trim();
     if (!providerCode) {
       return toast.warning('Select a freight provider code.');
     }
@@ -805,7 +820,9 @@ export default function CarrierTab({ division }) {
       credentials.client_secret = connectFreightData.client_secret.trim();
 
     if (Object.keys(credentials).length === 0) {
-      return toast.warning('Enter at least one credential field (username, password, account #, or client ID).');
+      return toast.warning(
+        'Enter at least one credential field (username, password, account #, or client ID).',
+      );
     }
 
     const nickname =
@@ -839,7 +856,9 @@ export default function CarrierTab({ division }) {
         ).unwrap();
       }
 
-      toast.success(`${nickname} connected to ShipStation and enabled for ${division?.divisionName}!`);
+      toast.success(
+        `${nickname} connected to ShipStation and enabled for ${division?.divisionName}!`,
+      );
       await Promise.all([
         dispatch(fetchConfiguredFreightProviders(division._id)),
         refreshAllShipStationAccounts({ force: true, silent: true }),
@@ -905,7 +924,10 @@ export default function CarrierTab({ division }) {
       });
     } catch (err) {
       toast.error(
-        extractErrorMessage(err, 'Failed to update ShipStation freight credentials.'),
+        extractErrorMessage(
+          err,
+          'Failed to update ShipStation freight credentials.',
+        ),
       );
     } finally {
       setIsSubmitting(false);
@@ -944,7 +966,10 @@ export default function CarrierTab({ division }) {
       closePanel();
     } catch (err) {
       toast.error(
-        extractErrorMessage(err, 'Failed to disconnect freight provider account.'),
+        extractErrorMessage(
+          err,
+          'Failed to disconnect freight provider account.',
+        ),
       );
     } finally {
       setIsSubmitting(false);
@@ -1000,7 +1025,10 @@ export default function CarrierTab({ division }) {
       setOpenedFromCatalog(false);
     } catch (err) {
       toast.error(
-        extractErrorMessage(err, 'Failed to save freight provider configuration.'),
+        extractErrorMessage(
+          err,
+          'Failed to save freight provider configuration.',
+        ),
       );
     } finally {
       setIsSubmitting(false);
@@ -1139,7 +1167,9 @@ export default function CarrierTab({ division }) {
                       >
                         <RefreshCw
                           size={17}
-                          className={isRefreshingLive ? 'animate-spin text-brand-gold' : ''}
+                          className={
+                            isRefreshingLive ? 'animate-spin text-brand-gold' : ''
+                          }
                         />
                       </button>
                       <button
@@ -1158,7 +1188,7 @@ export default function CarrierTab({ division }) {
                     <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                     <input
                       type="text"
-                      placeholder="Search by carrier name, provider code, or account #..."
+                      placeholder="Search by carrier name, nickname, code, or account #..."
                       value={catalogSearch}
                       onChange={(e) => setCatalogSearch(e.target.value)}
                       className="w-full pl-10 pr-9 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 placeholder:text-slate-400 focus:bg-white focus:ring-2 focus:ring-brand-gold/40 focus:border-brand-gold outline-none transition-all"
@@ -1224,76 +1254,74 @@ export default function CarrierTab({ division }) {
                         </p>
                       </div>
                     ) : (
-                      availableParcelCarriers.map(
-                        ({ platform, existingDoc, replacesActiveSameType }) => {
-                          const branding = getPlatformBranding(platform.code);
-                          const acctNum =
-                            platform.accountNumber || 'Primary Account';
-                          const serviceCount = (platform.services || []).length;
+                      availableParcelCarriers.map(({ platform, existingDoc }) => {
+                        const branding = getPlatformBranding(platform.code);
+                        const acctNum =
+                          platform.accountNumber || 'Primary Account';
+                        const serviceCount = (platform.services || []).length;
+                        const hasDistinctNick =
+                          platform.nickname &&
+                          platform.nickname.toLowerCase() !==
+                            String(platform.name || '').toLowerCase();
 
-                          return (
-                            <div
-                              key={platform.id}
-                              className="bg-white border border-slate-200/90 hover:border-brand-gold/70 hover:shadow-md rounded-2xl p-4 shadow-xs transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
-                            >
-                              <div className="flex items-center gap-3.5 min-w-0">
-                                <div
-                                  className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
-                                  style={{
-                                    backgroundColor: branding.bg,
-                                    color: branding.color,
-                                  }}
-                                >
-                                  <Truck size={20} />
-                                </div>
-                                <div className="min-w-0">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <p
-                                      className="text-sm font-black text-slate-900 truncate"
-                                      title={platform.name}
-                                    >
-                                      {platform.name}
-                                    </p>
-                                    {replacesActiveSameType ? (
-                                      <span className="text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 border border-sky-200">
-                                        Switch Account
-                                      </span>
-                                    ) : existingDoc ? (
-                                      <span className="text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200">
-                                        Previously Disabled
-                                      </span>
-                                    ) : null}
-                                  </div>
-                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-500 font-semibold">
-                                    <span className="font-mono text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded text-[10px]">
-                                      {acctNum}
+                        return (
+                          <div
+                            key={platform.id}
+                            className="bg-white border border-slate-200/90 hover:border-brand-gold/70 hover:shadow-md rounded-2xl p-4 shadow-xs transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
+                          >
+                            <div className="flex items-center gap-3.5 min-w-0">
+                              <div
+                                className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
+                                style={{
+                                  backgroundColor: branding.bg,
+                                  color: branding.color,
+                                }}
+                              >
+                                <Truck size={20} />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p
+                                    className="text-sm font-black text-slate-900 truncate"
+                                    title={platform.nickname || platform.name}
+                                  >
+                                    {platform.nickname || platform.name}
+                                  </p>
+                                  {existingDoc && (
+                                    <span className="text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200">
+                                      Previously Disabled
                                     </span>
-                                    <span>{serviceCount} Services</span>
-                                  </div>
+                                  )}
+                                </div>
+                                {hasDistinctNick && (
+                                  <p className="text-[11px] font-semibold text-slate-600 truncate mt-0.5">
+                                    {platform.name}
+                                  </p>
+                                )}
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-500 font-semibold">
+                                  <span className="font-mono text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded text-[10px]">
+                                    Acct: {acctNum}
+                                  </span>
+                                  <span className="font-mono text-[10px] text-slate-400">
+                                    {platform.id}
+                                  </span>
+                                  <span>• {serviceCount} Services</span>
                                 </div>
                               </div>
-
-                              <button
-                                onClick={() =>
-                                  openConfigurePanel(
-                                    platform,
-                                    existingDoc,
-                                    true,
-                                  )
-                                }
-                                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-brand-gold text-[10px] font-black uppercase tracking-widest transition-all active:scale-95 shrink-0"
-                              >
-                                <Plus size={13} />{' '}
-                                {replacesActiveSameType
-                                  ? 'Switch'
-                                  : existingDoc
-                                    ? 'Re-Enable'
-                                    : 'Select'}
-                              </button>
                             </div>
-                          );
-                        },
-                      )
+
+                            <button
+                              onClick={() =>
+                                openConfigurePanel(platform, existingDoc, true)
+                              }
+                              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-brand-gold text-[10px] font-black uppercase tracking-widest transition-all active:scale-95 shrink-0"
+                            >
+                              <Plus size={13} />{' '}
+                              {existingDoc ? 'Re-Enable' : 'Select'}
+                            </button>
+                          </div>
+                        );
+                      })
                     )
                   ) : (
                     <>
@@ -1636,13 +1664,18 @@ export default function CarrierTab({ division }) {
                       </div>
                       <div className="min-w-0">
                         <h3 className="text-base sm:text-lg font-black text-slate-900 tracking-tight leading-tight truncate">
-                          {selectedPlatform.name}
+                          {formData.accountName ||
+                            selectedPlatform.nickname ||
+                            selectedPlatform.name}
                         </h3>
                         <p className="text-[11px] text-slate-500 font-semibold mt-0.5 truncate">
                           {division?.divisionName} ·{' '}
-                          <span className="font-mono text-slate-600">
-                            {selectedPlatform.accountNumber || 'Primary'}
-                          </span>
+                          {selectedPlatform.nickname || selectedPlatform.name}{' '}
+                          {selectedPlatform.accountNumber && (
+                            <span className="font-mono text-slate-700">
+                              ({selectedPlatform.accountNumber})
+                            </span>
+                          )}
                         </p>
                       </div>
                     </div>
@@ -1789,6 +1822,26 @@ export default function CarrierTab({ division }) {
                           <p className="text-[10px] text-slate-400 font-medium mt-1">
                             Lower numbers appear first in carrier and service lists (default: 0).
                           </p>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 block">
+                              ShipStation Provider
+                            </label>
+                            <div className="w-full px-3.5 py-2.5 bg-slate-100/80 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 truncate">
+                              {selectedPlatform.name || 'N/A'}
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 block">
+                              ShipStation Nickname
+                            </label>
+                            <div className="w-full px-3.5 py-2.5 bg-slate-100/80 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 truncate">
+                              {selectedPlatform.nickname || 'None'}
+                            </div>
+                          </div>
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2319,7 +2372,9 @@ export default function CarrierTab({ division }) {
             >
               <RefreshCw
                 size={14}
-                className={isRefreshingLive ? 'animate-spin text-brand-gold' : ''}
+                className={
+                  isRefreshingLive ? 'animate-spin text-brand-gold' : ''
+                }
               />
               <span className="hidden sm:inline">Sync</span>
             </button>
@@ -2434,9 +2489,15 @@ export default function CarrierTab({ division }) {
               );
               const branding = getPlatformBranding(config.carrierType);
               const accountNumber =
-                config.accountNumber ||
                 matchedPlatform?.accountNumber ||
+                config.accountNumber ||
                 'Primary Account';
+              const ssNickname =
+                matchedPlatform?.nickname || config.nickname || '';
+              const showNickname =
+                ssNickname &&
+                ssNickname.toLowerCase() !==
+                  String(config.accountName || '').toLowerCase();
 
               return (
                 <div
@@ -2450,7 +2511,7 @@ export default function CarrierTab({ division }) {
                   />
 
                   <div>
-                    <div className="flex items-start justify-between gap-3 mb-5 pt-1">
+                    <div className="flex items-start justify-between gap-3 mb-4 pt-1">
                       <div className="flex items-center gap-3.5 min-w-0">
                         <div
                           className="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 shadow-xs"
@@ -2467,9 +2528,18 @@ export default function CarrierTab({ division }) {
                             title={config.accountName}
                           >
                             {config.accountName ||
+                              ssNickname ||
                               matchedPlatform?.name ||
                               config.carrierType}
                           </h4>
+                          {showNickname && (
+                            <p
+                              className="text-[11px] font-semibold text-slate-500 truncate mt-0.5"
+                              title={ssNickname}
+                            >
+                              {ssNickname}
+                            </p>
+                          )}
                           <div className="flex flex-wrap items-center gap-1.5 mt-1">
                             <span className="inline-flex items-center gap-1 text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/70">
                               <CheckCircle2 size={10} /> Active

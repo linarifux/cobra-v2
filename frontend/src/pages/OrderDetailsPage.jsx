@@ -1190,49 +1190,67 @@ export default function OrderDetailsPage() {
     newTotalBoxes,
     newCartons,
     newPallets,
-    newDimensions = null
+    newDimensions = null,
+    explicitPackages = null
   ) => {
     const newManualAdjustment = derivedItemWeightOz > 0
       ? Number((newTotalWeightOz - derivedItemWeightOz).toFixed(2))
       : 0;
     const defaultDims = deriveDefaultPackageDimensions(items);
 
-    const resolvedLength =
-      newDimensions && Number(newDimensions.length) > 0 ? Number(newDimensions.length) : null;
-    const resolvedWidth =
-      newDimensions && Number(newDimensions.width) > 0 ? Number(newDimensions.width) : null;
-    const resolvedHeight =
-      newDimensions && Number(newDimensions.height) > 0 ? Number(newDimensions.height) : null;
+    let currentPkgs = [];
 
-    let currentPkgs = [...packages];
+    if (Array.isArray(explicitPackages) && explicitPackages.length > 0) {
+      currentPkgs = explicitPackages.map((p) => ({
+        id: p.id || generateLocalId(),
+        packageCode: p.packageCode || 'package',
+        weightInOunces: Number(p.weightInOunces) || 16,
+        length: Number(p.length) > 0 ? Number(p.length) : defaultDims.length,
+        width: Number(p.width) > 0 ? Number(p.width) : defaultDims.width,
+        height: Number(p.height) > 0 ? Number(p.height) : defaultDims.height,
+      }));
+    } else {
+      const resolvedLength =
+        newDimensions && Number(newDimensions.length) > 0 ? Number(newDimensions.length) : null;
+      const resolvedWidth =
+        newDimensions && Number(newDimensions.width) > 0 ? Number(newDimensions.width) : null;
+      const resolvedHeight =
+        newDimensions && Number(newDimensions.height) > 0 ? Number(newDimensions.height) : null;
 
-    if (newTotalBoxes !== currentPkgs.length) {
-      if (newTotalBoxes > currentPkgs.length) {
-        const diff = newTotalBoxes - currentPkgs.length;
-        for (let i = 0; i < diff; i++) {
-          currentPkgs.push({
-            id: generateLocalId(),
-            packageCode: 'package',
-            weightInOunces: 0,
-            length: resolvedLength ?? defaultDims.length,
-            width: resolvedWidth ?? defaultDims.width,
-            height: resolvedHeight ?? defaultDims.height,
-          });
+      currentPkgs = [...packages];
+
+      if (newTotalBoxes !== currentPkgs.length) {
+        if (newTotalBoxes > currentPkgs.length) {
+          const diff = newTotalBoxes - currentPkgs.length;
+          for (let i = 0; i < diff; i++) {
+            currentPkgs.push({
+              id: generateLocalId(),
+              packageCode: 'package',
+              weightInOunces: 0,
+              length: resolvedLength ?? defaultDims.length,
+              width: resolvedWidth ?? defaultDims.width,
+              height: resolvedHeight ?? defaultDims.height,
+            });
+          }
+        } else if (newTotalBoxes > 0) {
+          currentPkgs = currentPkgs.slice(0, newTotalBoxes);
         }
-      } else if (newTotalBoxes > 0) {
-        currentPkgs = currentPkgs.slice(0, newTotalBoxes);
       }
+
+      const weightPerBox = newTotalBoxes > 0 ? (newTotalWeightOz / newTotalBoxes) : newTotalWeightOz;
+
+      currentPkgs = currentPkgs.map(p => ({
+        ...p,
+        weightInOunces: Number(weightPerBox.toFixed(2)),
+        length: resolvedLength ?? (Number(p.length) || defaultDims.length),
+        width: resolvedWidth ?? (Number(p.width) || defaultDims.width),
+        height: resolvedHeight ?? (Number(p.height) || defaultDims.height),
+      }));
     }
 
-    const weightPerBox = newTotalBoxes > 0 ? (newTotalWeightOz / newTotalBoxes) : newTotalWeightOz;
-
-    currentPkgs = currentPkgs.map(p => ({
-      ...p,
-      weightInOunces: Number(weightPerBox.toFixed(2)),
-      length: resolvedLength ?? (Number(p.length) || defaultDims.length),
-      width: resolvedWidth ?? (Number(p.width) || defaultDims.width),
-      height: resolvedHeight ?? (Number(p.height) || defaultDims.height),
-    }));
+    const computedTotalOz = Number(
+      currentPkgs.reduce((sum, p) => sum + (Number(p.weightInOunces) || 0), 0).toFixed(2)
+    );
 
     setPackages(currentPkgs);
     setCartoonsCount(newCartons);
@@ -1244,7 +1262,7 @@ export default function OrderDetailsPage() {
         cartoons: Number(newCartons) || 0,
         pallets: Number(newPallets) || 0,
         totalBoxes: currentPkgs.length,
-        totalWeightOunces: newTotalWeightOz,
+        totalWeightOunces: computedTotalOz,
         manuallyAdjustedWeightOunces: newManualAdjustment,
       })
     };
@@ -1257,6 +1275,7 @@ export default function OrderDetailsPage() {
       toast.error(`Failed to save metrics: ${error}`);
     }
   };
+
 
   const handlePrintDocsAndPick = async () => {
     setIsGeneratingDocs(true);

@@ -3,6 +3,9 @@ import mongoose from 'mongoose';
 const orderItemSchema = new mongoose.Schema(
   {
     sku: { type: String, required: true },
+    corporateSku: { type: String, default: '' },
+    orderLine: { type: Number },
+    netSuiteItemId: { type: String, default: '' },
     name: { type: String, required: true },
     quantity: { type: Number, required: true, min: 1 },
     unitPrice: { type: Number, required: true, min: 0 },
@@ -158,11 +161,11 @@ const orderSchema = new mongoose.Schema(
       totalWeightOunces: { type: Number, default: 0 },
       packages: [
         {
-          packageCode: { type: String },
-          weightInOunces: { type: Number },
-          length: { type: Number },
-          width: { type: Number },
-          height: { type: Number },
+          packageCode: { type: String, default: 'package' },
+          weightInOunces: { type: Number, default: 16 },
+          length: { type: Number, default: 10 },
+          width: { type: Number, default: 10 },
+          height: { type: Number, default: 10 },
         },
       ],
     },

@@ -3,6 +3,18 @@ import Carrier from '../models/Carrier.js';
 import { catchAsync } from '../utils/catchAsync.js';
 import AppError from '../utils/AppError.js';
 
+const formatShipStationId = (id) => {
+  const cleaned = String(id || '').trim();
+  if (!cleaned) return '';
+  return /^se-/i.test(cleaned) ? cleaned : `se-${cleaned}`;
+};
+
+const getShipStationIdVariants = (id) => {
+  const formatted = formatShipStationId(id);
+  if (!formatted) return [];
+  return [...new Set([formatted, formatted.replace(/^se-/i, '')])];
+};
+
 // Strictly sanitize enabledServices to match carrierServiceSchema
 const sanitizeEnabledServices = (services) => {
   if (!Array.isArray(services)) return [];
@@ -20,7 +32,11 @@ const sanitizeEnabledServices = (services) => {
 };
 
 // Build a clean payload strictly matching models/Carrier.js
-const buildCarrierPayload = (body = {}, fallbackDivisionId = null, isPartial = false) => {
+const buildCarrierPayload = (
+  body = {},
+  fallbackDivisionId = null,
+  isPartial = false,
+) => {
   const payload = {};
 
   const division = body.division || fallbackDivisionId;
@@ -30,7 +46,7 @@ const buildCarrierPayload = (body = {}, fallbackDivisionId = null, isPartial = f
 
   if (!isPartial || Object.prototype.hasOwnProperty.call(body, 'shipStationId')) {
     if (body.shipStationId !== undefined) {
-      payload.shipStationId = String(body.shipStationId).trim();
+      payload.shipStationId = formatShipStationId(body.shipStationId);
     }
   }
 
@@ -44,6 +60,10 @@ const buildCarrierPayload = (body = {}, fallbackDivisionId = null, isPartial = f
     if (body.accountName !== undefined) {
       payload.accountName = String(body.accountName).trim();
     }
+  }
+
+  if (!isPartial || Object.prototype.hasOwnProperty.call(body, 'nickname')) {
+    payload.nickname = String(body.nickname ?? '').trim();
   }
 
   if (!isPartial || Object.prototype.hasOwnProperty.call(body, 'accountNumber')) {
@@ -73,24 +93,30 @@ export const createCarrier = catchAsync(async (req, res, next) => {
   const payload = buildCarrierPayload(req.body, req.params.divisionId, false);
 
   if (!payload.division) {
-    return next(new AppError('A division ID is required to configure a carrier.', 400));
+    return next(
+      new AppError('A division ID is required to configure a carrier.', 400),
+    );
   }
   if (!payload.shipStationId || !payload.carrierType || !payload.accountName) {
     return next(
-      new AppError('ShipStation ID, carrier code, and account display name are required.', 400),
+      new AppError(
+        'ShipStation ID, carrier code, and account display name are required.',
+        400,
+      ),
     );
   }
 
-  // Enforce the { division, carrierType } compound unique index with a clear message
+  // Enforce uniqueness per { division, shipStationId }
+  const idVariants = getShipStationIdVariants(payload.shipStationId);
   const existingCarrier = await Carrier.findOne({
     division: payload.division,
-    carrierType: payload.carrierType,
+    shipStationId: { $in: idVariants },
   });
 
   if (existingCarrier) {
     return next(
       new AppError(
-        `${payload.carrierType} is already configured for this division. Please update the existing profile instead.`,
+        `ShipStation account ${payload.shipStationId} is already configured for this division. Please update the existing profile instead.`,
         400,
       ),
     );
@@ -139,7 +165,9 @@ export const getCarrierById = catchAsync(async (req, res, next) => {
   );
 
   if (!carrier) {
-    return next(new AppError('No carrier configuration found with that ID', 404));
+    return next(
+      new AppError('No carrier configuration found with that ID', 404),
+    );
   }
 
   res.status(200).json({
@@ -160,15 +188,16 @@ export const updateCarrier = catchAsync(async (req, res, next) => {
     targetCarrier = await Carrier.findById(req.params.id);
   }
 
-  // 2. Fallback lookup by compound unique key { division, carrierType } if the client sent a stale _id
-  if (!targetCarrier && updatePayload.division && updatePayload.carrierType) {
+  // 2. Fallback lookup by { division, shipStationId } if the client sent a stale _id
+  if (!targetCarrier && updatePayload.division && updatePayload.shipStationId) {
+    const idVariants = getShipStationIdVariants(updatePayload.shipStationId);
     targetCarrier = await Carrier.findOne({
       division: updatePayload.division,
-      carrierType: updatePayload.carrierType,
+      shipStationId: { $in: idVariants },
     });
   }
 
-  // 3. If still not found: recover cleanly when a full valid Carrier payload is provided, else return 404
+  // 3. Recover cleanly when a full valid Carrier payload is provided, else return 404
   if (!targetCarrier) {
     const hasFullPayload = Boolean(
       updatePayload.division &&
@@ -192,23 +221,27 @@ export const updateCarrier = catchAsync(async (req, res, next) => {
     return next(new AppError('No carrier found with that ID', 404));
   }
 
-  // Prevent colliding with another carrier's { division, carrierType } unique index
+  // Prevent colliding with another carrier's { division, shipStationId } unique index
   const nextDivision = updatePayload.division || targetCarrier.division;
-  const nextCarrierType = updatePayload.carrierType || targetCarrier.carrierType;
+  const nextShipStationId =
+    updatePayload.shipStationId || targetCarrier.shipStationId;
 
-  const conflict = await Carrier.findOne({
-    _id: { $ne: targetCarrier._id },
-    division: nextDivision,
-    carrierType: nextCarrierType,
-  });
+  if (nextDivision && nextShipStationId) {
+    const idVariants = getShipStationIdVariants(nextShipStationId);
+    const conflict = await Carrier.findOne({
+      _id: { $ne: targetCarrier._id },
+      division: nextDivision,
+      shipStationId: { $in: idVariants },
+    });
 
-  if (conflict) {
-    return next(
-      new AppError(
-        `${nextCarrierType} is already configured for this division on another profile.`,
-        400,
-      ),
-    );
+    if (conflict) {
+      return next(
+        new AppError(
+          `ShipStation account ${nextShipStationId} is already configured for this division on another profile.`,
+          400,
+        ),
+      );
+    }
   }
 
   const carrier = await Carrier.findByIdAndUpdate(
