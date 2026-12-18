@@ -59,10 +59,16 @@ const normalizeTrackingPackages = ({
   totalWeightOunces = 0,
 }) => {
   const totalWeightLbs = Math.max(Number(totalWeightOunces || 0) / 16, 0.1);
+  const seen = new Set();
 
   if (Array.isArray(packages) && packages.some((p) => p.trackingNumber)) {
     return packages
-      .filter((p) => p.trackingNumber && String(p.trackingNumber).trim())
+      .filter((p) => {
+        const tn = String(p?.trackingNumber || "").trim();
+        if (!tn || seen.has(tn.toLowerCase())) return false;
+        seen.add(tn.toLowerCase());
+        return true;
+      })
       .map((p, idx) => ({
         trackingNumber: String(p.trackingNumber).trim(),
         weightLbs: Number(
@@ -78,10 +84,16 @@ const normalizeTrackingPackages = ({
   const rawTrackingList = Array.isArray(trackingNumbers)
     ? trackingNumbers
     : String(trackingNumber || "")
-        .split(",")
+        .split(/[,;\n]+/)
         .map((t) => t.trim());
 
-  const validTrackings = rawTrackingList.filter(Boolean);
+  const validTrackings = rawTrackingList.filter((tn) => {
+    const clean = String(tn || "").trim();
+    if (!clean || seen.has(clean.toLowerCase())) return false;
+    seen.add(clean.toLowerCase());
+    return true;
+  });
+
   const perBoxWeight = Number(
     Math.max(totalWeightLbs / (validTrackings.length || 1), 0.1).toFixed(2),
   );
@@ -698,7 +710,7 @@ export const executeNetSuiteOrderFulfillment = async (
     }
   }
 
-  const transformQueryParams =
+  const baseTransformParams =
     restEndpointType === "salesOrder" && locationId
       ? { init: `inventorylocation:${locationId}` }
       : {};
@@ -707,6 +719,7 @@ export const executeNetSuiteOrderFulfillment = async (
 
   let fulfillmentResponse;
   try {
+    // replace: "package" removes NetSuite's auto-generated blank tracking row
     const payload = {
       ...basePayload,
       ...buildPackageSublist(normalizedPackages, "package"),
@@ -715,7 +728,7 @@ export const executeNetSuiteOrderFulfillment = async (
     fulfillmentResponse = await netSuiteService.request(
       "POST",
       transformEndpoint,
-      transformQueryParams,
+      { ...baseTransformParams, replace: "package" },
       payload,
     );
   } catch (firstError) {
@@ -737,7 +750,7 @@ export const executeNetSuiteOrderFulfillment = async (
       fulfillmentResponse = await netSuiteService.request(
         "POST",
         transformEndpoint,
-        transformQueryParams,
+        { ...baseTransformParams, replace: fallbackSublist },
         retryPayload,
       );
     } else {
