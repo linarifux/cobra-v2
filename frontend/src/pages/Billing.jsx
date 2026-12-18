@@ -13,6 +13,9 @@ import {
   ArrowLeft,
   Package,
   Box,
+  Truck,
+  TrendingUp,
+  Layers,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import jsPDF from 'jspdf';
@@ -110,6 +113,11 @@ export default function Billing() {
     return `${formatCurrency(num)}${suffix}`;
   };
 
+  const formatPercent = (part, total) => {
+    if (!total || total <= 0) return '0.0%';
+    return `${((Number(part) / Number(total)) * 100).toFixed(1)}%`;
+  };
+
   const formatDate = (dateStr) =>
     new Date(dateStr).toLocaleDateString('en-US', {
       month: 'short',
@@ -204,7 +212,13 @@ export default function Billing() {
     let orderProcessingIntl = 0;
     let orderShippingCosts = 0;
 
+    // Exact Operational Quantities for Every Recap Row
     let totalProcessedOrdersCount = filteredOrders.length;
+    let totalLineItemsCount = 0;
+    let billableLineItemsCount = 0;
+    let totalOrderWeightLbs = 0;
+    let billableWeightOverageLbs = 0;
+    let totalPiecesPicked = 0;
     let totalCartonsUsed = 0;
     let totalPackagesUsed = 0;
     let totalPalletsUsed = 0;
@@ -231,6 +245,25 @@ export default function Billing() {
       const shippingCost = Number(o.shippingDetails?.shippingCost) || 0;
       orderShippingCosts += shippingCost;
 
+      // Line Items & Pieces
+      const orderLines = Array.isArray(o.items) ? o.items : [];
+      totalLineItemsCount += orderLines.length;
+      if (orderLines.length > 3) {
+        billableLineItemsCount += orderLines.length - 3;
+      }
+      totalPiecesPicked += orderLines.reduce(
+        (sum, item) => sum + (Number(item.quantity) || 0),
+        0,
+      );
+
+      // Weight (oz -> lbs)
+      const orderWeightOz = Number(o.shippingDetails?.totalWeightOunces) || 0;
+      const orderWeightLbs = orderWeightOz / 16;
+      totalOrderWeightLbs += orderWeightLbs;
+      if (orderWeightLbs > 20) {
+        billableWeightOverageLbs += orderWeightLbs - 20;
+      }
+
       totalCartonsUsed += Number(o.shippingDetails?.cartoons) || 0;
       totalPackagesUsed += Number(o.shippingDetails?.totalBoxes) || 0;
       totalPalletsUsed += Number(o.shippingDetails?.pallets) || 0;
@@ -256,6 +289,7 @@ export default function Billing() {
     let receivingPalletsSupplied = 0;
     let receivingCartons = 0;
     let receivingUnits = 0;
+    let receivingWeightOverageLbs = 0;
     let totalReceivingOrdersCount = filteredReceiving.length;
 
     filteredReceiving.forEach((r) => {
@@ -264,10 +298,29 @@ export default function Billing() {
       receivingPalletsSupplied += Number(r.suppliedPallets) || 0;
       receivingCartons += Number(r.numberOfCartons) || 0;
       receivingUnits += Number(r.quantity) || 0;
+      receivingWeightOverageLbs +=
+        Number(r.weightOverageLbs ?? r.overageWeight ?? r.weightOverage) || 0;
     });
 
     const grandTotal =
       grandProcessingTotal + orderShippingCosts + receivingTotal;
+
+    const avgOrderTotal =
+      totalProcessedOrdersCount > 0
+        ? (grandProcessingTotal + orderShippingCosts) / totalProcessedOrdersCount
+        : 0;
+    const avgProcessingPerOrder =
+      totalProcessedOrdersCount > 0
+        ? grandProcessingTotal / totalProcessedOrdersCount
+        : 0;
+    const avgShippingCost =
+      shipmentsWithCostCount > 0
+        ? orderShippingCosts / shipmentsWithCostCount
+        : 0;
+    const avgReceivingPerLog =
+      totalReceivingOrdersCount > 0
+        ? receivingTotal / totalReceivingOrdersCount
+        : 0;
 
     return {
       hasData: filteredOrders.length > 0 || filteredReceiving.length > 0,
@@ -285,6 +338,11 @@ export default function Billing() {
       orderShippingCosts,
       grandProcessingTotal,
       totalProcessedOrdersCount,
+      totalLineItemsCount,
+      billableLineItemsCount,
+      totalOrderWeightLbs,
+      billableWeightOverageLbs,
+      totalPiecesPicked,
       totalCartonsUsed,
       totalPackagesUsed,
       totalPalletsUsed,
@@ -297,7 +355,12 @@ export default function Billing() {
       receivingPalletsSupplied,
       receivingCartons,
       receivingUnits,
+      receivingWeightOverageLbs,
       grandTotal,
+      avgOrderTotal,
+      avgProcessingPerOrder,
+      avgShippingCost,
+      avgReceivingPerLog,
     };
   }, [orders, receivingLogs, exportCustomer, exportStartDate, exportEndDate]);
 
@@ -329,81 +392,145 @@ export default function Billing() {
     const suppliedPalletRate =
       rc?.suppliedPalletFeeRate ?? rc?.providedPalletFeeRate;
 
-    const rows = [
+    const gt = billingSummary.grandTotal;
+
+    return [
+      {
+        section: 'Outbound Processing',
+        isSectionHeader: true,
+      },
       {
         activity: 'Order Base Fees:',
         quantity: billingSummary.totalProcessedOrdersCount.toLocaleString(),
+        quantitySub: 'orders',
         rate: formatOrderBaseRate(),
         rateTitle:
           pc?.baseFeeUpTo10lbs !== undefined && pc?.baseFee11To20lbs !== undefined
             ? `Up to 10 lbs: ${formatCurrency(pc.baseFeeUpTo10lbs)} | 11–20 lbs: ${formatCurrency(pc.baseFee11To20lbs)}`
             : undefined,
+        amountNum: billingSummary.orderProcessingBase,
         amount: formatCurrency(billingSummary.orderProcessingBase),
+        sharePct: gt > 0 ? (billingSummary.orderProcessingBase / gt) * 100 : 0,
       },
       {
         activity: 'Line Item Surcharges:',
-        quantity: '-',
+        quantity: billingSummary.totalLineItemsCount.toLocaleString(),
+        quantitySub:
+          billingSummary.billableLineItemsCount > 0
+            ? `${billingSummary.billableLineItemsCount.toLocaleString()} extra (>3)`
+            : 'total lines',
         rate: formatRate(pc?.lineItemSurcharge),
+        amountNum: billingSummary.orderProcessingLineItems,
         amount: formatCurrency(billingSummary.orderProcessingLineItems),
+        sharePct:
+          gt > 0 ? (billingSummary.orderProcessingLineItems / gt) * 100 : 0,
       },
       {
         activity: 'Weight Surcharges:',
-        quantity: '-',
+        quantity: `${billingSummary.totalOrderWeightLbs.toFixed(1)} lbs`,
+        quantitySub:
+          billingSummary.billableWeightOverageLbs > 0
+            ? `${billingSummary.billableWeightOverageLbs.toFixed(1)} lbs over 20`
+            : 'total weight',
         rate: formatRate(pc?.weightSurcharge, '/lb'),
+        amountNum: billingSummary.orderProcessingWeight,
         amount: formatCurrency(billingSummary.orderProcessingWeight),
+        sharePct: gt > 0 ? (billingSummary.orderProcessingWeight / gt) * 100 : 0,
       },
       {
         activity: 'Piece Pick Surcharges:',
-        quantity: '-',
+        quantity: billingSummary.totalPiecesPicked.toLocaleString(),
+        quantitySub: 'pieces',
         rate: formatRate(pc?.pieceSurcharge),
+        amountNum: billingSummary.orderProcessingPieces,
         amount: formatCurrency(billingSummary.orderProcessingPieces),
+        sharePct: gt > 0 ? (billingSummary.orderProcessingPieces / gt) * 100 : 0,
       },
       {
         activity: 'Cartons:',
         quantity: billingSummary.totalCartonsUsed.toLocaleString(),
+        quantitySub: 'cartons',
         rate: formatRate(pc?.cartonSurcharge),
+        amountNum: billingSummary.orderProcessingCartons,
         amount: formatCurrency(billingSummary.orderProcessingCartons),
+        sharePct:
+          gt > 0 ? (billingSummary.orderProcessingCartons / gt) * 100 : 0,
       },
       {
         activity: 'Packages:',
         quantity: billingSummary.totalPackagesUsed.toLocaleString(),
+        quantitySub: 'boxes',
         rate: formatRate(pc?.packageSurcharge),
+        amountNum: billingSummary.orderProcessingPackages,
         amount: formatCurrency(billingSummary.orderProcessingPackages),
+        sharePct:
+          gt > 0 ? (billingSummary.orderProcessingPackages / gt) * 100 : 0,
       },
       {
         activity: 'Pallet Processing:',
         quantity: billingSummary.totalPalletsUsed.toLocaleString(),
+        quantitySub: 'pallets',
         rate: formatRate(pc?.palletProcessingFee),
+        amountNum: billingSummary.orderProcessingPallets,
         amount: formatCurrency(billingSummary.orderProcessingPallets),
+        sharePct:
+          gt > 0 ? (billingSummary.orderProcessingPallets / gt) * 100 : 0,
       },
       {
         activity: 'International Shipments:',
         quantity: billingSummary.intlShipmentsCount.toLocaleString(),
+        quantitySub: 'shipments',
         rate: formatRate(pc?.internationalSurcharge),
+        amountNum: billingSummary.orderProcessingIntl,
         amount: formatCurrency(billingSummary.orderProcessingIntl),
+        sharePct: gt > 0 ? (billingSummary.orderProcessingIntl / gt) * 100 : 0,
       },
       {
         activity: 'Rush Orders:',
         quantity: billingSummary.rushShipmentsCount.toLocaleString(),
+        quantitySub: 'orders',
         rate: formatRate(pc?.rushSurcharge),
+        amountNum: billingSummary.orderProcessingRush,
         amount: formatCurrency(billingSummary.orderProcessingRush),
+        sharePct: gt > 0 ? (billingSummary.orderProcessingRush / gt) * 100 : 0,
       },
       {
         activity: 'Total Processing Fees:',
-        quantity: '-',
-        rate: '-',
+        quantity: billingSummary.totalProcessedOrdersCount.toLocaleString(),
+        quantitySub: 'orders',
+        rate:
+          billingSummary.totalProcessedOrdersCount > 0
+            ? `${formatCurrency(billingSummary.avgProcessingPerOrder)} avg`
+            : '-',
+        amountNum: billingSummary.grandProcessingTotal,
         amount: formatCurrency(billingSummary.grandProcessingTotal),
+        sharePct: gt > 0 ? (billingSummary.grandProcessingTotal / gt) * 100 : 0,
         isSubtotal: true,
+      },
+      {
+        section: 'Shipping & Freight',
+        isSectionHeader: true,
       },
       {
         activity: 'Shipping Costs:',
         quantity: billingSummary.shipmentsWithCostCount.toLocaleString(),
-        rate: '-',
+        quantitySub: `of ${billingSummary.totalProcessedOrdersCount} orders`,
+        rate:
+          billingSummary.shipmentsWithCostCount > 0
+            ? `${formatCurrency(billingSummary.avgShippingCost)} avg`
+            : '-',
+        amountNum: billingSummary.orderShippingCosts,
         amount: formatCurrency(billingSummary.orderShippingCosts),
+        sharePct: gt > 0 ? (billingSummary.orderShippingCosts / gt) * 100 : 0,
+      },
+      {
+        section: 'Inbound Receiving',
+        isSectionHeader: true,
       },
       {
         activity: 'Receiving Orders:',
         quantity: billingSummary.totalReceivingOrdersCount.toLocaleString(),
+        quantitySub: 'receipts',
         rate: formatRate(rc?.baseRatePerLineItem),
         amount: '-',
         isReceiving: true,
@@ -411,6 +538,7 @@ export default function Billing() {
       {
         activity: 'Receiving Units:',
         quantity: billingSummary.receivingUnits.toLocaleString(),
+        quantitySub: 'units',
         rate: '-',
         amount: '-',
         isReceiving: true,
@@ -418,6 +546,7 @@ export default function Billing() {
       {
         activity: 'Receiving Cartons:',
         quantity: billingSummary.receivingCartons.toLocaleString(),
+        quantitySub: 'cartons',
         rate: '-',
         amount: '-',
         isReceiving: true,
@@ -427,9 +556,12 @@ export default function Billing() {
             {
               activity: 'Receiving Weight Overage:',
               quantity:
-                rc?.baseWeightAllowance !== undefined
-                  ? `> ${Number(rc.baseWeightAllowance).toLocaleString()} lbs`
-                  : '-',
+                billingSummary.receivingWeightOverageLbs > 0
+                  ? `${billingSummary.receivingWeightOverageLbs.toFixed(1)} lbs`
+                  : rc?.baseWeightAllowance !== undefined
+                    ? `0 lbs (> ${Number(rc.baseWeightAllowance).toLocaleString()} lbs)`
+                    : '0 lbs',
+              quantitySub: 'overage',
               rate: formatRate(rc.overageRatePerPound, '/lb'),
               amount: '-',
               isReceiving: true,
@@ -439,6 +571,7 @@ export default function Billing() {
       {
         activity: 'Pallets Received:',
         quantity: billingSummary.receivingPalletsReceived.toLocaleString(),
+        quantitySub: 'pallets',
         rate: formatRate(rc?.palletProcessingFeeRate),
         amount: '-',
         isReceiving: true,
@@ -446,21 +579,26 @@ export default function Billing() {
       {
         activity: 'Pallets Supplied:',
         quantity: billingSummary.receivingPalletsSupplied.toLocaleString(),
+        quantitySub: 'pallets',
         rate: formatRate(suppliedPalletRate),
         amount: '-',
         isReceiving: true,
       },
       {
         activity: 'Receiving Total Charges:',
-        quantity: '-',
-        rate: '-',
+        quantity: billingSummary.totalReceivingOrdersCount.toLocaleString(),
+        quantitySub: 'receipts',
+        rate:
+          billingSummary.totalReceivingOrdersCount > 0
+            ? `${formatCurrency(billingSummary.avgReceivingPerLog)} avg`
+            : '-',
+        amountNum: billingSummary.receivingTotal,
         amount: formatCurrency(billingSummary.receivingTotal),
+        sharePct: gt > 0 ? (billingSummary.receivingTotal / gt) * 100 : 0,
         isReceiving: true,
         isReceivingTotal: true,
       },
     ];
-
-    return rows;
   }, [billingSummary, activeProcessingCharge, activeReceivingCharge]);
 
   // --- INVOICE GENERATOR ---
@@ -504,16 +642,20 @@ export default function Billing() {
         35,
       );
 
-      const tableData = summaryRows.map((row) => [
+      const printableRows = summaryRows.filter((row) => !row.isSectionHeader);
+      const tableData = printableRows.map((row) => [
         row.activity,
-        row.quantity,
+        row.quantitySub && row.quantity !== '-'
+          ? `${row.quantity} ${row.quantitySub}`
+          : row.quantity,
         row.rate,
+        row.sharePct !== undefined ? `${row.sharePct.toFixed(1)}%` : '-',
         row.amount,
       ]);
 
       autoTable(doc, {
         startY: 40,
-        head: [['Activity', 'Quantity', 'Rate', 'Amount']],
+        head: [['Activity', 'Quantity', 'Rate', 'Share', 'Amount']],
         body: tableData,
         theme: 'plain',
         headStyles: {
@@ -524,19 +666,23 @@ export default function Billing() {
         },
         styles: { fontSize: 9, cellPadding: 3, textColor: [40, 40, 40] },
         columnStyles: {
-          0: { cellWidth: 74, fontStyle: 'bold' },
-          1: { cellWidth: 30 },
-          2: { cellWidth: 44, halign: 'right' },
-          3: { cellWidth: 34, halign: 'right' },
+          0: { cellWidth: 62, fontStyle: 'bold' },
+          1: { cellWidth: 42 },
+          2: { cellWidth: 32, halign: 'right' },
+          3: { cellWidth: 18, halign: 'right' },
+          4: { cellWidth: 28, halign: 'right' },
         },
         didParseCell: function (data) {
-          // Right-align Rate & Amount header cells to match values below
-          if (data.section === 'head' && (data.column.index === 2 || data.column.index === 3)) {
+          if (
+            data.section === 'head' &&
+            (data.column.index === 2 ||
+              data.column.index === 3 ||
+              data.column.index === 4)
+          ) {
             data.cell.styles.halign = 'right';
           }
-          // Bold subtotal rows in PDF
           if (data.section === 'body') {
-            const rowMeta = summaryRows[data.row.index];
+            const rowMeta = printableRows[data.row.index];
             if (rowMeta?.isSubtotal || rowMeta?.isReceivingTotal) {
               data.cell.styles.fontStyle = 'bold';
               data.cell.styles.textColor = [0, 0, 0];
@@ -742,38 +888,135 @@ export default function Billing() {
 
             {/* View Switching Logic */}
             {!showDetails ? (
-              /* --- 1. SUMMARY VIEW --- */
-              <div className="animate-fade-in">
-                <div className="overflow-x-auto">
+              /* --- 1. ANALYTICAL SUMMARY VIEW --- */
+              <div className="animate-fade-in space-y-6">
+                {/* KPI Analytical Breakdown Strip */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="bg-slate-900 text-white rounded-2xl p-5 shadow-md border border-slate-800">
+                    <div className="flex items-center justify-between text-slate-400 text-[10px] font-black uppercase tracking-widest">
+                      <span>Grand Total</span>
+                      <TrendingUp size={14} className="text-brand-gold" />
+                    </div>
+                    <p className="text-2xl font-black text-brand-gold mt-2 tabular-nums">
+                      {formatCurrency(billingSummary.grandTotal)}
+                    </p>
+                    <p className="text-[11px] font-medium text-slate-400 mt-1">
+                      {billingSummary.totalProcessedOrdersCount} orders ·{' '}
+                      {billingSummary.totalReceivingOrdersCount} receipts
+                    </p>
+                  </div>
+
+                  <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs">
+                    <div className="flex items-center justify-between text-slate-500 text-[10px] font-black uppercase tracking-widest">
+                      <span>Processing Fees</span>
+                      <Layers size={14} className="text-amber-500" />
+                    </div>
+                    <p className="text-2xl font-black text-slate-900 mt-2 tabular-nums">
+                      {formatCurrency(billingSummary.grandProcessingTotal)}
+                    </p>
+                    <p className="text-[11px] font-semibold text-slate-500 mt-1">
+                      {formatPercent(
+                        billingSummary.grandProcessingTotal,
+                        billingSummary.grandTotal,
+                      )}{' '}
+                      of total ·{' '}
+                      {formatCurrency(billingSummary.avgProcessingPerOrder)}/order
+                    </p>
+                  </div>
+
+                  <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs">
+                    <div className="flex items-center justify-between text-slate-500 text-[10px] font-black uppercase tracking-widest">
+                      <span>Shipping Costs</span>
+                      <Truck size={14} className="text-blue-500" />
+                    </div>
+                    <p className="text-2xl font-black text-slate-900 mt-2 tabular-nums">
+                      {formatCurrency(billingSummary.orderShippingCosts)}
+                    </p>
+                    <p className="text-[11px] font-semibold text-slate-500 mt-1">
+                      {formatPercent(
+                        billingSummary.orderShippingCosts,
+                        billingSummary.grandTotal,
+                      )}{' '}
+                      of total · {billingSummary.shipmentsWithCostCount} billed
+                    </p>
+                  </div>
+
+                  <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs">
+                    <div className="flex items-center justify-between text-slate-500 text-[10px] font-black uppercase tracking-widest">
+                      <span>Receiving Total</span>
+                      <Box size={14} className="text-emerald-500" />
+                    </div>
+                    <p className="text-2xl font-black text-slate-900 mt-2 tabular-nums">
+                      {formatCurrency(billingSummary.receivingTotal)}
+                    </p>
+                    <p className="text-[11px] font-semibold text-slate-500 mt-1">
+                      {formatPercent(
+                        billingSummary.receivingTotal,
+                        billingSummary.grandTotal,
+                      )}{' '}
+                      of total · {billingSummary.receivingUnits.toLocaleString()}{' '}
+                      units
+                    </p>
+                  </div>
+                </div>
+
+                {/* Grouped Activity Table */}
+                <div className="overflow-x-auto border border-slate-200/80 rounded-2xl bg-white shadow-xs">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b-2 border-slate-300">
-                        <th className="py-3 px-4 text-xs font-black uppercase tracking-widest text-slate-500 w-[40%]">
+                      <tr className="border-b-2 border-slate-200 bg-slate-50">
+                        <th className="py-3.5 px-4 text-[11px] font-black uppercase tracking-widest text-slate-500 w-[34%]">
                           Activity
                         </th>
-                        <th className="py-3 px-4 text-xs font-black uppercase tracking-widest text-slate-500 w-[20%]">
+                        <th className="py-3.5 px-4 text-[11px] font-black uppercase tracking-widest text-slate-500 w-[20%]">
                           Quantity
                         </th>
-                        <th className="py-3 px-4 text-xs font-black uppercase tracking-widest text-slate-500 w-[20%] text-right">
+                        <th className="py-3.5 px-4 text-[11px] font-black uppercase tracking-widest text-slate-500 w-[16%] text-right">
                           Rate
                         </th>
-                        <th className="py-3 px-4 text-xs font-black uppercase tracking-widest text-slate-500 w-[20%] text-right">
+                        <th className="py-3.5 px-4 text-[11px] font-black uppercase tracking-widest text-slate-500 w-[14%] text-right">
+                          Share
+                        </th>
+                        <th className="py-3.5 px-4 text-[11px] font-black uppercase tracking-widest text-slate-500 w-[16%] text-right">
                           Amount
                         </th>
                       </tr>
                     </thead>
                     <tbody className="text-sm font-bold text-slate-700">
                       {summaryRows.map((row) => {
+                        if (row.isSectionHeader) {
+                          return (
+                            <tr
+                              key={`section-${row.section}`}
+                              className="bg-slate-100/90 border-y border-slate-200"
+                            >
+                              <td
+                                colSpan={5}
+                                className="py-2 px-4 text-[10px] font-black uppercase tracking-[0.18em] text-slate-500"
+                              >
+                                {row.section}
+                              </td>
+                            </tr>
+                          );
+                        }
+
                         const rowClass = row.isSubtotal
-                          ? 'border-b-2 border-slate-300 hover:bg-slate-50/50 bg-slate-50/80'
-                          : row.isReceiving
-                            ? 'border-b border-slate-100 hover:bg-slate-50/50 bg-slate-100'
-                            : 'border-b border-slate-100 hover:bg-slate-50/50';
+                          ? 'border-b-2 border-slate-300 bg-amber-50/40'
+                          : row.isReceivingTotal
+                            ? 'border-t border-slate-300 bg-emerald-50/40'
+                            : row.isReceiving
+                              ? 'border-b border-slate-100 hover:bg-slate-50/80 bg-slate-50/40'
+                              : 'border-b border-slate-100 hover:bg-slate-50/80';
+
+                        const clampedPct = Math.min(
+                          100,
+                          Math.max(0, Number(row.sharePct) || 0),
+                        );
 
                         return (
                           <tr key={row.activity} className={rowClass}>
                             <td
-                              className={`py-4 px-4 text-slate-900 ${
+                              className={`py-3.5 px-4 text-slate-900 ${
                                 row.isSubtotal || row.isReceivingTotal
                                   ? 'font-black'
                                   : ''
@@ -781,16 +1024,29 @@ export default function Billing() {
                             >
                               {row.activity}
                             </td>
-                            <td
-                              className={`py-4 px-4 ${
-                                row.quantity === '-' ? 'text-slate-400' : ''
-                              }`}
-                            >
-                              {row.quantity}
+
+                            <td className="py-3.5 px-4">
+                              <div className="flex flex-col leading-tight">
+                                <span
+                                  className={
+                                    row.quantity === '-'
+                                      ? 'text-slate-400'
+                                      : 'text-slate-900 font-extrabold tabular-nums'
+                                  }
+                                >
+                                  {row.quantity}
+                                </span>
+                                {row.quantitySub && row.quantity !== '-' && (
+                                  <span className="text-[10px] font-semibold text-slate-400 mt-0.5">
+                                    {row.quantitySub}
+                                  </span>
+                                )}
+                              </div>
                             </td>
+
                             <td
                               title={row.rateTitle}
-                              className={`py-4 px-4 text-right font-mono text-xs ${
+                              className={`py-3.5 px-4 text-right font-mono text-xs ${
                                 row.rate === '-'
                                   ? 'text-slate-400'
                                   : 'text-slate-600'
@@ -798,15 +1054,40 @@ export default function Billing() {
                             >
                               {row.rate}
                             </td>
+
+                            <td className="py-3.5 px-4 text-right">
+                              {row.sharePct !== undefined ? (
+                                <div className="flex flex-col items-end gap-1">
+                                  <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                                    {clampedPct.toFixed(1)}%
+                                  </span>
+                                  <div className="w-16 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full ${
+                                        row.isSubtotal
+                                          ? 'bg-brand-gold'
+                                          : row.isReceivingTotal
+                                            ? 'bg-emerald-500'
+                                            : 'bg-slate-400'
+                                      }`}
+                                      style={{ width: `${clampedPct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-slate-300">-</span>
+                              )}
+                            </td>
+
                             <td
-                              className={`py-4 px-4 text-right ${
+                              className={`py-3.5 px-4 text-right tabular-nums ${
                                 row.isSubtotal
                                   ? 'font-black text-brand-gold'
                                   : row.amount === '-'
                                     ? 'text-slate-400'
                                     : row.isReceivingTotal
-                                      ? 'font-black text-slate-900'
-                                      : ''
+                                      ? 'font-black text-emerald-700'
+                                      : 'text-slate-900'
                               }`}
                             >
                               {row.amount}
@@ -818,12 +1099,19 @@ export default function Billing() {
                   </table>
                 </div>
 
-                <div className="flex justify-end pt-6 mt-2">
+                {/* Grand Total Footer */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2">
+                  <p className="text-xs font-semibold text-slate-500">
+                    Average combined cost per outbound order:{' '}
+                    <span className="font-black text-slate-800 tabular-nums">
+                      {formatCurrency(billingSummary.avgOrderTotal)}
+                    </span>
+                  </p>
                   <div className="bg-slate-900 text-white rounded-2xl px-6 py-4 flex items-center gap-6 shadow-xl">
                     <span className="text-xs font-black uppercase tracking-widest text-slate-400">
                       Calculated Total
                     </span>
-                    <span className="text-2xl font-black text-brand-gold">
+                    <span className="text-2xl font-black text-brand-gold tabular-nums">
                       {formatCurrency(billingSummary.grandTotal)}
                     </span>
                   </div>

@@ -1183,6 +1183,7 @@ export default function OrderDetailsPage() {
     }
   };
 
+
   // Delete/void a linked NetSuite Item Fulfillment (e.g. after voiding a shipping label)
   const handleDeleteNetSuiteFulfillment = async (fulfillmentId, tranId) => {
     if (
@@ -1221,7 +1222,7 @@ export default function OrderDetailsPage() {
     }
   };
 
-  // Fires instantly when the "Save Metrics" button is pressed inside the ShippingPanel modal
+// Fires instantly when the "Save Metrics" button is pressed inside the ShippingPanel modal
   const handleDirectSaveMetrics = async (
     newTotalWeightOz,
     newTotalBoxes,
@@ -1306,7 +1307,68 @@ export default function OrderDetailsPage() {
 
     try {
       await dispatch(updateOrder({ id: currentOrder._id, updateData: payload })).unwrap();
-      toast.success('Shipment metrics safely saved to database.');
+
+      // Push updated box weights & dimensions directly to ShipStation if linked to a pending shipment
+      if (canSyncShipStationOnSave) {
+        setIsSyncingShipStation(true);
+        try {
+          const shipstationUpdatePayload = {
+            packages: currentPkgs.map((p) => ({
+              packageCode: p.packageCode || 'package',
+              weightInOunces: Number(p.weightInOunces) || 16,
+              length: Number(p.length) || 10,
+              width: Number(p.width) || 10,
+              height: Number(p.height) || 10,
+            })),
+            isResidential: fulfillmentData.isResidential,
+            shipFromId: fulfillmentData.shipFromId,
+            confirmation: fulfillmentData.confirmation || 'none',
+            shippingAddress: buildLiveShippingAddressPayload(),
+            carrierId: shipping.carrierId,
+            shipStationId: shipping.shipStationId,
+            carrierCode: shipping.carrierType,
+            serviceCode: shipping.serviceCode,
+            cartoons: Number(newCartons) || 0,
+            pallets: Number(newPallets) || 0,
+            totalBoxes: currentPkgs.length,
+            totalWeightOunces: computedTotalOz,
+            processingFees: processingFeesPreview,
+          };
+
+          const ssRes = await api.put(
+            `/shipstation/shipments/${currentOrder._id}`,
+            shipstationUpdatePayload
+          );
+
+          const updatedShipmentId =
+            ssRes.data?.data?.order?.shipstationDetails?.orderId || ssOrderId;
+
+          dispatch(invalidateShipStationShipmentCache());
+          if (updatedShipmentId) {
+            dispatch(
+              fetchShipStationShipmentById({
+                shipmentId: updatedShipmentId,
+                forceRefresh: true,
+              })
+            );
+          }
+
+          toast.success('Shipment metrics saved and synced to ShipStation.');
+        } catch (ssError) {
+          const ssErrMsg =
+            ssError?.response?.data?.message ||
+            ssError?.message ||
+            'ShipStation rejected the metrics update.';
+          toast.warning('Metrics saved in COBRA, but ShipStation update failed.', {
+            description: ssErrMsg,
+          });
+        } finally {
+          setIsSyncingShipStation(false);
+        }
+      } else {
+        toast.success('Shipment metrics safely saved to database.');
+      }
+
       dispatch(fetchOrderById(currentOrder._id));
     } catch (error) {
       toast.error(`Failed to save metrics: ${error}`);
