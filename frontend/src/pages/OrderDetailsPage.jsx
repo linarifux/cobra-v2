@@ -1092,27 +1092,61 @@ export default function OrderDetailsPage() {
     }
   };
 
-  // Manual retry / push fulfillment to NetSuite (sends exact mapped NetSuite products & tracking)
+ // Manual retry / push fulfillment to NetSuite (sends exact mapped NetSuite products & ALL tracking numbers, WITHOUT shippingCost)
   const handleSyncToNetSuite = async () => {
     const orderIdOrTranId = nsOrderLookupKey;
-    const trackingStr = String(shipping.trackingNumber || currentOrder?.shippingDetails?.trackingNumber || '').trim();
+    const rawTracking = String(
+      shipping.trackingNumber || currentOrder?.shippingDetails?.trackingNumber || ''
+    ).trim();
 
     if (!isNetSuiteOrder || !orderIdOrTranId) {
       return toast.warning("This order is not linked to a NetSuite reference.");
     }
-    if (!trackingStr) {
-      return toast.warning("Add a tracking number before syncing to NetSuite.");
+
+    // Parse single or multiple tracking numbers (comma, semicolon, or newline separated)
+    const trackingList = [
+      ...new Set(
+        rawTracking
+          .split(/[,;\n]+/)
+          .map((t) => t.trim())
+          .filter(Boolean)
+      ),
+    ];
+
+    if (trackingList.length === 0) {
+      return toast.warning("Add at least one tracking number before syncing to NetSuite.");
     }
 
     const nsItemsPayload = buildNetSuiteLineItemsPayload();
 
+    // Pair each tracking number with its corresponding package weight (falls back to even split)
+    const fallbackPerBoxOz =
+      (Number(finalPayloadWeightOz) ||
+        Number(currentOrder?.shippingDetails?.totalWeightOunces || 0) ||
+        16) / trackingList.length;
+
+    const netSuitePackages = trackingList.map((tn, idx) => {
+      const boxOz = Number(packages[idx]?.weightInOunces) || fallbackPerBoxOz;
+      return {
+        trackingNumber: tn,
+        weightLbs: Number(Math.max(boxOz / 16, 0.1).toFixed(2)),
+        description: `Box ${idx + 1}`,
+      };
+    });
+
     const fulfillmentPayload = {
       shipStatus: 'C',
-      trackingNumber: trackingStr,
-      totalWeightOunces: Number(finalPayloadWeightOz) || Number(currentOrder?.shippingDetails?.totalWeightOunces || 0),
-      shippingCost: effectiveShippingCost,
-      shipDate: (shippedAt ? new Date(shippedAt) : new Date()).toISOString().split('T')[0],
-      carrierType: shipping.carrierType || currentOrder?.shippingDetails?.carrierType || '',
+      trackingNumber: trackingList[0],
+      trackingNumbers: trackingList,
+      packages: netSuitePackages,
+      totalWeightOunces:
+        Number(finalPayloadWeightOz) ||
+        Number(currentOrder?.shippingDetails?.totalWeightOunces || 0),
+      shipDate: (shippedAt ? new Date(shippedAt) : new Date())
+        .toISOString()
+        .split('T')[0],
+      carrierType:
+        shipping.carrierType || currentOrder?.shippingDetails?.carrierType || '',
       memo: `Shipped via COBRA (${currentOrder?.orderNumber || 'N/A'})`,
       locationId: 586,
       ...(nsItemsPayload.length > 0 ? { items: nsItemsPayload } : {}),
@@ -1124,9 +1158,9 @@ export default function OrderDetailsPage() {
       ).unwrap();
 
       toast.promise(syncPromise, {
-        loading: `Syncing fulfillment to NetSuite (${orderIdOrTranId})...`,
-        success: `NetSuite order ${orderIdOrTranId} marked Shipped with tracking!`,
-        error: (err) => `NetSuite sync failed: ${err}`
+        loading: `Syncing ${trackingList.length} tracking number(s) to NetSuite (${orderIdOrTranId})...`,
+        success: `NetSuite order ${orderIdOrTranId} marked Shipped with ${trackingList.length} tracking number(s)!`,
+        error: (err) => `NetSuite sync failed: ${err}`,
       });
 
       await syncPromise;
@@ -1141,7 +1175,10 @@ export default function OrderDetailsPage() {
     } catch (err) {
       setNetSuiteSyncState({
         synced: false,
-        error: typeof err === 'string' ? err : (err?.message || 'NetSuite fulfillment sync failed.')
+        error:
+          typeof err === 'string'
+            ? err
+            : err?.message || 'NetSuite fulfillment sync failed.',
       });
     }
   };
@@ -2280,34 +2317,48 @@ export default function OrderDetailsPage() {
           </div>
 
           {linkedNsFulfillments.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-emerald-200/70">
-              {linkedNsFulfillments.map((f) => (
-                <div
-                  key={f.id}
-                  className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-[11px] text-slate-800"
-                >
-                  <span className="font-mono font-black text-emerald-800">
-                    {f.tranid || `IF #${f.id}`}
-                  </span>
-                  <span className="text-[9px] font-black uppercase text-emerald-600">
-                    {f.status_name || f.status || 'Shipped'}
-                  </span>
-                  {f.linkedtrackingnumberlist && (
-                    <span className="font-mono text-[10px] text-slate-500">
-                      {f.linkedtrackingnumberlist}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteNetSuiteFulfillment(f.id, f.tranid)}
-                    disabled={isSyncingNetSuite}
-                    title="Delete Item Fulfillment in NetSuite"
-                    className="p-0.5 rounded text-slate-400 hover:text-red-600 transition-colors cursor-pointer disabled:opacity-40"
+            <div className="space-y-2.5 pt-3 border-t border-emerald-200/70">
+              <p className="text-[10px] font-black uppercase tracking-widest text-emerald-700">
+                Linked NetSuite Item Fulfillments ({linkedNsFulfillments.length})
+              </p>
+              <div className="grid grid-cols-1 gap-2.5">
+                {linkedNsFulfillments.map((f) => (
+                  <div
+                    key={f.id}
+                    className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-white border border-emerald-200/90 shadow-xs"
                   >
-                    <Trash2 size={11} />
-                  </button>
-                </div>
-              ))}
+                    <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                      <span className="text-sm font-mono font-black text-emerald-900">
+                        {f.tranid || `IF #${f.id}`}
+                      </span>
+                      <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        {f.status_name || f.status || 'Shipped'}
+                      </span>
+                      {f.trandate && (
+                        <span className="text-xs font-semibold text-slate-400">
+                          {f.trandate}
+                        </span>
+                      )}
+                      {f.linkedtrackingnumberlist && (
+                        <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 border border-slate-200/80">
+                          {f.linkedtrackingnumberlist}
+                        </span>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteNetSuiteFulfillment(f.id, f.tranid)}
+                      disabled={isSyncingNetSuite}
+                      title="Delete Item Fulfillment in NetSuite"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 hover:border-rose-600 text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer disabled:opacity-40 shrink-0"
+                    >
+                      <Trash2 size={14} />
+                      <span>Delete</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>

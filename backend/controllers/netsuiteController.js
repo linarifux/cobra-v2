@@ -539,7 +539,6 @@ export const executeNetSuiteOrderFulfillment = async (
     trackingNumbers,
     packages = [],
     totalWeightOunces = 0,
-    shippingCost,
     shipDate, // Optional YYYY-MM-DD
     shipStatus = "C", // A = Picked, B = Packed, C = Shipped
     memo,
@@ -572,15 +571,11 @@ export const executeNetSuiteOrderFulfillment = async (
     ? String(shipStatus).toUpperCase()
     : "C";
 
+  // Note: shippingCost is intentionally omitted so NetSuite's shipping cost is not modified
   const basePayload = {
     shipStatus: { id: normalizedShipStatus },
     ...(shipDate ? { tranDate: shipDate } : {}),
     ...(memo ? { memo } : {}),
-    ...(shippingCost !== undefined &&
-    shippingCost !== null &&
-    !isNaN(Number(shippingCost))
-      ? { shippingCost: Number(shippingCost) }
-      : {}),
   };
 
   if (Array.isArray(items) && items.length > 0) {
@@ -755,7 +750,7 @@ export const executeNetSuiteOrderFulfillment = async (
     : null;
   const trackingList = normalizedPackages.map((p) => p.trackingNumber);
 
-  // Sync fulfillment metadata back to local NetSuiteOrder if it exists
+  // Sync fulfillment metadata back to local NetSuiteOrder if it exists (shippingCost untouched)
   if (createdFulfillmentId) {
     const cobraStatus = normalizedShipStatus === "C" ? "Shipped" : "Picked";
     await NetSuiteOrder.findOneAndUpdate(
@@ -765,9 +760,6 @@ export const executeNetSuiteOrderFulfillment = async (
           status: cobraStatus,
           latestFulfillmentId: createdFulfillmentId,
           "shippingDetails.trackingNumber": trackingList.join(", "),
-          ...(shippingCost !== undefined && !isNaN(Number(shippingCost))
-            ? { "shippingDetails.shippingCost": Number(shippingCost) }
-            : {}),
           ...(normalizedShipStatus === "C"
             ? { shippedAt: shipDate ? new Date(shipDate) : new Date() }
             : {}),
@@ -777,7 +769,6 @@ export const executeNetSuiteOrderFulfillment = async (
             fulfillmentId: createdFulfillmentId,
             shipStatus: normalizedShipStatus,
             trackingNumbers: trackingList,
-            shippingCost: Number(shippingCost) || 0,
             shipDate: shipDate ? new Date(shipDate) : new Date(),
             memo: memo || "",
           },
@@ -918,7 +909,6 @@ export const updateFulfillmentById = async (req, res) => {
       shipStatus,
       shipDate,
       memo,
-      shippingCost,
       trackingNumber,
       trackingNumbers,
       packages,
@@ -932,11 +922,6 @@ export const updateFulfillmentById = async (req, res) => {
       ...(shipStatus ? { shipStatus: { id: String(shipStatus).toUpperCase() } } : {}),
       ...(shipDate ? { tranDate: shipDate } : {}),
       ...(memo !== undefined ? { memo } : {}),
-      ...(shippingCost !== undefined &&
-      shippingCost !== null &&
-      !isNaN(Number(shippingCost))
-        ? { shippingCost: Number(shippingCost) }
-        : {}),
     };
 
     const normalizedPackages = normalizeTrackingPackages({
