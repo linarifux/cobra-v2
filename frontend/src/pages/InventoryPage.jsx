@@ -185,6 +185,10 @@ export default function InventoryPage() {
       available: item.available ?? 0,
       onOrder: item.pipelineSupply ?? item.openOrders ?? 0,
       minThreshold: item.min ?? item.safetyBuffer ?? 0,
+      code: item.productCode || item.sku || 'N/A',
+      corporateSku: item.corporateSku || '',
+      transferSku: item.transferSku || '',
+      transferConversion: item.transferConversion ?? 1,
     }));
   }, [apiInventory]);
 
@@ -194,8 +198,10 @@ export default function InventoryPage() {
       const matchesSearch = query === '' || 
         item.desc?.toLowerCase().includes(query) || 
         item.code?.toLowerCase().includes(query) ||
-        item.customer?.toLowerCase().includes(query);
-        
+        item.customer?.toLowerCase().includes(query) ||
+        item.corporateSku?.toLowerCase().includes(query) ||
+        item.transferSku?.toLowerCase().includes(query);
+
       const matchesCustomer = customerFilter === 'All' || item.customerId === customerFilter;
       const matchesDivision = divisionFilter === 'All' || item.divisionId === divisionFilter;
       const matchesCategory = categoryFilter === 'All' || item.categoryId === categoryFilter;

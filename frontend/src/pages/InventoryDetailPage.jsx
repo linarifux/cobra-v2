@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 import { 
   ArrowLeft, Package, Tag, User, MapPin, 
   DollarSign, TrendingUp, History, ShieldAlert, Layers, ExternalLink, Loader2, 
-  Info, Trash2, Box, Edit2, Weight // <-- Added Weight icon
+  Info, Trash2, Box, Edit2, Weight, ArrowLeftRight // <-- Added Weight icon
 } from 'lucide-react';
 
 // Redux Actions
@@ -251,6 +251,12 @@ export default function InventoryDetail() {
                 <span className="text-[11px] font-mono font-black text-slate-900 uppercase tracking-widest bg-brand-gold px-3 py-1 rounded-lg shadow-sm">
                   Corporate SKU: {item.corporateSku || 'N/A'}
                 </span>
+
+                {item.transferSku && (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-mono font-black text-indigo-100 uppercase tracking-widest bg-indigo-600/80 border border-indigo-400/40 px-3 py-1 rounded-lg shadow-sm">
+                    <ArrowLeftRight size={12} /> Transfer SKU: {item.transferSku} (÷ {item.transferConversion ?? 1})
+                  </span>
+                )}
                 
                 {/* PROMINENT TYPE PIECE BADGE */}
                 {item.typePiece && (

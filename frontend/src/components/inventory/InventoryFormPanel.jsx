@@ -298,7 +298,7 @@ export default function InventoryFormPanel({
     setFormData((prev) => ({ ...prev, weight: newTotal }));
   };
 
-  const handleSubmit = async (e) => {
+const handleSubmit = async (e) => {
     e.preventDefault();
     if (!formData.productCode || !formData.description || !formData.customer) {
       return toast.warning('Missing Fields', {
@@ -313,16 +313,31 @@ export default function InventoryFormPanel({
       .filter(Boolean)
       .join(', ');
 
+    // Omit read-only fields so empty date strings or stale counters never break updates
+    const {
+      openOrders,
+      qtyLastReceived,
+      dateLastReceived,
+      ...editableFields
+    } = formData;
+
+    const parsedConversion = parseFloat(formData.transferConversion);
+    const safeConversion =
+      Number.isFinite(parsedConversion) && parsedConversion > 0
+        ? parsedConversion
+        : 1;
+
     const payload = {
-      ...formData,
+      ...editableFields,
+      productCode: String(formData.productCode || '').trim(),
       corporateSku: String(formData.corporateSku || '').trim(),
       transferSku: String(formData.transferSku || '').trim(),
-      transferConversion: Math.max(0, Number(formData.transferConversion) || 0),
-      sku: formData.productCode,
-      itemName: formData.description,
-      price: Number(formData.price) || 0,
-      price2: Number(formData.price2) || 0,
-      weight: Number(formData.weight) || 0,
+      transferConversion: safeConversion,
+      sku: String(formData.productCode || '').trim(),
+      itemName: String(formData.description || '').trim(),
+      price: Math.max(0, Number(formData.price) || 0),
+      price2: Math.max(0, Number(formData.price2) || 0),
+      weight: Math.max(0, Number(formData.weight) || 0),
       length: Math.max(0, Number(formData.length) || 0),
       width: Math.max(0, Number(formData.width) || 0),
       height: Math.max(0, Number(formData.height) || 0),

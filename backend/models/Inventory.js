@@ -92,7 +92,6 @@ const inventorySchema = new mongoose.Schema(
     admin: { type: Boolean, default: false },
     offWeb: { type: Boolean, default: false },
 
-    
     // --- Pricing ---
     price: { type: Number, default: 0, min: 0 },
     price2: { type: Number, default: 0, min: 0 },
@@ -105,11 +104,11 @@ const inventorySchema = new mongoose.Schema(
     lowPoint2: { type: Number, default: 0 },
 
     // --- Live Quantitative Data ---
+    // Negative values allowed so backordered/oversold items can still be edited safely
     available: { 
       type: Number, 
       required: true, 
-      default: 0,
-      min: [0, 'Available units cannot be negative outside of ledger calculations']
+      default: 0
     },
     openOrders: { type: Number, default: 0 },
     qtyLastReceived: { type: Number, default: 0 },
@@ -153,6 +152,5 @@ inventorySchema.virtual('storageLocations', {
 
 // Indexes for fast lookup
 inventorySchema.index({ customer: 1 });
-// inventorySchema.index({ productCode: 1 });
 
 export default mongoose.model('Inventory', inventorySchema);
