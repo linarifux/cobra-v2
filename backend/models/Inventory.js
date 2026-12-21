@@ -21,6 +21,16 @@ const inventorySchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    transferSku: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    transferConversion: {
+      type: Number,
+      default: 1,
+      min: 0,
+    },
     itemName: { 
       type: String, 
       required: [true, 'Item name is required'],
