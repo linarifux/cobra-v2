@@ -4,13 +4,13 @@ export const GATEWAY_DIVISION_ID = "6a970ae2a05720738c1318ab";
 export const generateLocalId = () =>
   `loc_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
-export const createInitialPackage = () => ({
+export const createInitialPackage = (dims = {}) => ({
   id: generateLocalId(),
   packageCode: "package",
   weightInOunces: 0,
-  length: 10,
-  width: 10,
-  height: 10,
+  length: Number(dims.length) > 0 ? Number(dims.length) : 10,
+  width: Number(dims.width) > 0 ? Number(dims.width) : 10,
+  height: Number(dims.height) > 0 ? Number(dims.height) : 10,
 });
 
 export const isTransferRecord = (record) =>
@@ -24,6 +24,53 @@ export const isInternationalCountry = (country = "") =>
 
 const stripLeadingNumericId = (val = "") =>
   String(val || "").replace(/^\d+\s+/, "").trim();
+
+// Matches a NetSuite line item SKU against COBRA Inventory:
+// 1. transferSku (Gateway division first, then global)
+// 2. corporateSku (Gateway division first, then global)
+// 3. sku / productCode (Gateway division first, then global)
+export const findMatchingInventoryForNetSuite = (
+  inventoryData = [],
+  netSuiteSku = "",
+) => {
+  const normalized = String(netSuiteSku || "").trim().toLowerCase();
+  if (!normalized || !Array.isArray(inventoryData) || inventoryData.length === 0) {
+    return { matchedStock: null, matchedBy: null };
+  }
+
+  const inGatewayDiv = (inv) =>
+    String(inv?.division?._id || inv?.division || "") === GATEWAY_DIVISION_ID;
+
+  const eq = (val) => String(val || "").trim().toLowerCase() === normalized;
+
+  // 1. Check transferSku first
+  const transferMatch =
+    inventoryData.find((inv) => inGatewayDiv(inv) && eq(inv.transferSku)) ||
+    inventoryData.find((inv) => eq(inv.transferSku));
+  if (transferMatch) {
+    return { matchedStock: transferMatch, matchedBy: "transferSku" };
+  }
+
+  // 2. Check corporateSku
+  const corpMatch =
+    inventoryData.find((inv) => inGatewayDiv(inv) && eq(inv.corporateSku)) ||
+    inventoryData.find((inv) => eq(inv.corporateSku));
+  if (corpMatch) {
+    return { matchedStock: corpMatch, matchedBy: "corporateSku" };
+  }
+
+  // 3. Fallback to native sku / productCode
+  const nativeMatch =
+    inventoryData.find(
+      (inv) => inGatewayDiv(inv) && (eq(inv.sku) || eq(inv.productCode)),
+    ) ||
+    inventoryData.find((inv) => eq(inv.sku) || eq(inv.productCode));
+  if (nativeMatch) {
+    return { matchedStock: nativeMatch, matchedBy: "sku" };
+  }
+
+  return { matchedStock: null, matchedBy: null };
+};
 
 export const determineShippingService = (
   netSuiteShipString,
@@ -150,18 +197,27 @@ export const mapNetSuiteRecordToState = (
   const lineItems = record.item?.items || [];
   const items = lineItems.map((i) => {
     const netSuiteItemId = i.item?.id ? String(i.item.id).trim() : "";
-    const netSuiteSku = String(i.item?.refName || netSuiteItemId || "UNKNOWN").trim();
+    const netSuiteSku = String(
+      i.item?.refName || netSuiteItemId || "UNKNOWN",
+    ).trim();
     const rawName = i.description || i.name || "Unknown Item";
 
-    const matchedStock = inventoryData.find((inv) => {
-      const invDivisionId = String(inv.division?._id || inv.division || "");
-      const corpSku = String(inv.corporateSku || "").trim().toLowerCase();
-      return (
-        invDivisionId === GATEWAY_DIVISION_ID &&
-        corpSku !== "" &&
-        corpSku === netSuiteSku.toLowerCase()
-      );
-    });
+    const { matchedStock, matchedBy } = findMatchingInventoryForNetSuite(
+      inventoryData,
+      netSuiteSku,
+    );
+
+    const rawQty = Number(i.quantity) || 1;
+    const transferConversion =
+      Number(matchedStock?.transferConversion) > 0
+        ? Number(matchedStock.transferConversion)
+        : 1;
+    const isTransferMatch = matchedBy === "transferSku";
+
+    const resolvedQty =
+      (isTransfer || isTransferMatch) && transferConversion > 1
+        ? Number((rawQty / transferConversion).toFixed(2))
+        : rawQty;
 
     const cobraUnitCost =
       matchedStock?.unitCost !== undefined && matchedStock?.unitCost !== null
@@ -174,16 +230,24 @@ export const mapNetSuiteRecordToState = (
       netSuiteItemId,
       netSuiteLocationId: i.location?.id ? Number(i.location.id) : null,
       name: matchedStock
-        ? matchedStock.itemName || matchedStock.name || rawName
+        ? matchedStock.itemName || matchedStock.description || matchedStock.name || rawName
         : rawName,
-      sku: matchedStock?.sku || netSuiteSku,
-      corporateSku: netSuiteSku,
-      qty: Number(i.quantity) || 1,
+      sku: matchedStock?.sku || matchedStock?.productCode || netSuiteSku,
+      corporateSku: matchedStock?.corporateSku || netSuiteSku,
+      transferSku: matchedStock?.transferSku || (isTransferMatch ? netSuiteSku : ""),
+      transferConversion,
+      matchedBy,
+      matchedInventoryId: matchedStock?._id || null,
+      originalQty: rawQty,
+      qty: resolvedQty,
       quantityFulfilled: Number(i.quantityFulfilled) || 0,
       quantityBackOrdered: Number(i.quantityBackOrdered) || 0,
       price: isTransfer ? 0 : cobraUnitCost,
-      weight: matchedStock?.weight || 0,
-      mappedViaApi: Boolean(matchedStock?.sku),
+      weight: Number(matchedStock?.weight) || 0,
+      length: Number(matchedStock?.length) || 0,
+      width: Number(matchedStock?.width) || 0,
+      height: Number(matchedStock?.height) || 0,
+      mappedViaApi: Boolean(matchedStock?.sku || matchedStock?.productCode),
     };
   });
 
@@ -337,6 +401,8 @@ export const buildCobraCreationPayload = ({
   items: items.map((i) => ({
     sku: i.sku,
     corporateSku: i.corporateSku || i.sku,
+    ...(i.transferSku ? { transferSku: i.transferSku } : {}),
+    ...(i.transferConversion ? { transferConversion: Number(i.transferConversion) } : {}),
     orderLine: i.orderLine ?? undefined,
     netSuiteItemId: i.netSuiteItemId || undefined,
     name: i.name,
@@ -401,13 +467,6 @@ export const buildNetSuiteFulfillmentPayload = ({
     ? labelResponse.trackingNumbers
     : undefined;
 
-  const resolvedShippingCost =
-    labelResponse.shipmentCost ??
-    labelResponse.shippingCost ??
-    labelResponse.cost ??
-    shipping.shippingCost ??
-    order?.shippingDetails?.shippingCost;
-
   const rawShipDate = labelResponse.shipDate || new Date().toISOString();
   const shipDate = String(rawShipDate).split("T")[0];
 
@@ -447,10 +506,6 @@ export const buildNetSuiteFulfillmentPayload = ({
     totalWeightOunces:
       Number(totalWeightOunces) ||
       Number(order?.shippingDetails?.totalWeightOunces || 0),
-    shippingCost:
-      resolvedShippingCost !== undefined && resolvedShippingCost !== ""
-        ? Number(resolvedShippingCost)
-        : undefined,
     shipDate,
     carrierType:
       labelResponse.carrierCode ||

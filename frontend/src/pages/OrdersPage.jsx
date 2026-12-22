@@ -520,10 +520,10 @@ export default function OrdersPage() {
     return map;
   }, [divisionsData]);
 
-  const inventoryBySku = useMemo(() => {
+const inventoryBySku = useMemo(() => {
     const map = new Map();
     inventoryData.forEach((inv) => {
-      [inv?.sku, inv?.corporateSku, inv?.productCode].forEach((code) => {
+      [inv?.sku, inv?.corporateSku, inv?.transferSku, inv?.productCode].forEach((code) => {
         const norm = String(code || '').trim().toLowerCase();
         if (norm && !map.has(norm)) map.set(norm, inv);
       });

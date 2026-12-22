@@ -2,6 +2,16 @@ import React, { useState, useEffect, useMemo } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { useDispatch, useSelector, useStore } from "react-redux";
 import { toast } from "sonner";
+import {
+  ArrowLeftRight,
+  Package,
+  MapPin,
+  Weight,
+  Ruler,
+  Box,
+  ExternalLink,
+  Tag,
+} from "lucide-react";
 
 // slices
 import {
@@ -63,6 +73,20 @@ const VALID_COBRA_STATUSES = [
   "Delivered",
   "Billed",
 ];
+
+const formatLocationsLabel = (inv) => {
+  if (Array.isArray(inv?.locations) && inv.locations.length > 0) {
+    const names = inv.locations
+      .map((loc) =>
+        typeof loc === "object"
+          ? loc.designation || loc.name || ""
+          : String(loc),
+      )
+      .filter(Boolean);
+    if (names.length > 0) return names.join(", ");
+  }
+  return inv?.locationString || "Unassigned";
+};
 
 export default function NetSuiteOrderDetail() {
   const { id } = useParams();
@@ -127,7 +151,7 @@ export default function NetSuiteOrderDetail() {
     String(mappedRecordId) === String(id) &&
     Boolean(loadedRecord);
 
-  // --- SINGLE COORDINATED PARALLEL FETCH (ALWAYS FRESH) + COBRA SKU & UNIT COST MAP ---
+  // --- SINGLE COORDINATED PARALLEL FETCH (ALWAYS FRESH) + COBRA SKU & TRANSFER SKU MAP ---
   useEffect(() => {
     if (!id) return;
     let isCancelled = false;
@@ -199,8 +223,14 @@ export default function NetSuiteOrderDetail() {
           if (item.mappedViaApi) {
             const localMatch = inventoryList.find(
               (inv) =>
-                String(inv.sku || "").trim().toLowerCase() ===
-                String(item.sku || "").trim().toLowerCase(),
+                (item.matchedInventoryId &&
+                  String(inv._id) === String(item.matchedInventoryId)) ||
+                String(inv.sku || "")
+                  .trim()
+                  .toLowerCase() ===
+                  String(item.sku || "")
+                    .trim()
+                    .toLowerCase(),
             );
 
             if (
@@ -233,14 +263,41 @@ export default function NetSuiteOrderDetail() {
                   ? Number(invRecord.unitCost)
                   : item.price;
 
+              const conv =
+                Number(invRecord.transferConversion) > 0
+                  ? Number(invRecord.transferConversion)
+                  : 1;
+              const rawQty = Number(item.originalQty ?? item.qty) || 1;
+              const matchedByTransfer =
+                String(invRecord.transferSku || "")
+                  .trim()
+                  .toLowerCase() === lookupSku.toLowerCase();
+              const resolvedQty =
+                (isFreshTransfer || matchedByTransfer) && conv > 1
+                  ? Number((rawQty / conv).toFixed(2))
+                  : rawQty;
+
               return {
                 ...item,
-                sku: invRecord.sku || item.sku,
+                sku: invRecord.sku || invRecord.productCode || item.sku,
                 corporateSku:
-                  item.corporateSku || invRecord.corporateSku || lookupSku,
-                name: invRecord.itemName || invRecord.name || item.name,
+                  invRecord.corporateSku || item.corporateSku || lookupSku,
+                transferSku: invRecord.transferSku || item.transferSku || "",
+                transferConversion: conv,
+                matchedBy: matchedByTransfer ? "transferSku" : "corporateSku",
+                matchedInventoryId: invRecord._id || null,
+                originalQty: rawQty,
+                qty: resolvedQty,
+                name:
+                  invRecord.itemName ||
+                  invRecord.description ||
+                  invRecord.name ||
+                  item.name,
                 price: isFreshTransfer ? 0 : resolvedUnitCost,
-                weight: invRecord.weight ?? item.weight,
+                weight: Number(invRecord.weight) || item.weight || 0,
+                length: Number(invRecord.length) || item.length || 0,
+                width: Number(invRecord.width) || item.width || 0,
+                height: Number(invRecord.height) || item.height || 0,
                 mappedViaApi: true,
               };
             }
@@ -259,6 +316,16 @@ export default function NetSuiteOrderDetail() {
         0,
       );
 
+      let maxL = 0;
+      let maxW = 0;
+      let stackedH = 0;
+      resolvedItems.forEach((it) => {
+        const q = Math.max(1, Number(it.qty) || 1);
+        if (Number(it.length) > maxL) maxL = Number(it.length);
+        if (Number(it.width) > maxW) maxW = Number(it.width);
+        if (Number(it.height) > 0) stackedH += Number(it.height) * q;
+      });
+
       setLoadedRecord(freshRecord);
       setOrderStatus(mapped.orderStatus);
       setAddress(mapped.address);
@@ -268,7 +335,11 @@ export default function NetSuiteOrderDetail() {
       setItems(resolvedItems);
       setPackages([
         {
-          ...createInitialPackage(),
+          ...createInitialPackage({
+            length: maxL > 0 ? Number(maxL.toFixed(2)) : 10,
+            width: maxW > 0 ? Number(maxW.toFixed(2)) : 10,
+            height: stackedH > 0 ? Number(stackedH.toFixed(2)) : 10,
+          }),
           weightInOunces:
             mappedItemsWeightOz > 0
               ? Number(mappedItemsWeightOz.toFixed(2))
@@ -285,6 +356,49 @@ export default function NetSuiteOrderDetail() {
       dispatch(clearSelectedRecord());
     };
   }, [id, reloadCount, dispatch, store]);
+
+  // --- RESOLVE MATCHED TRANSFER-SKU INVENTORY RECORDS FOR DISPLAY ---
+  const transferInventoryMatches = useMemo(() => {
+    if (
+      !Array.isArray(items) ||
+      items.length === 0 ||
+      !Array.isArray(inventoryData)
+    ) {
+      return [];
+    }
+
+    return items
+      .map((line) => {
+        const candidates = [line.transferSku, line.corporateSku, line.sku]
+          .map((s) =>
+            String(s || "")
+              .trim()
+              .toLowerCase(),
+          )
+          .filter(Boolean);
+
+        const matchedInv =
+          inventoryData.find((inv) => {
+            const invTransfer = String(inv?.transferSku || "")
+              .trim()
+              .toLowerCase();
+            return invTransfer !== "" && candidates.includes(invTransfer);
+          }) ||
+          (line.matchedBy === "transferSku" && line.matchedInventoryId
+            ? inventoryData.find(
+                (inv) => String(inv._id) === String(line.matchedInventoryId),
+              )
+            : null);
+
+        if (!matchedInv) return null;
+
+        return {
+          line,
+          inventory: matchedInv,
+        };
+      })
+      .filter(Boolean);
+  }, [items, inventoryData]);
 
   // --- DERIVED CALCULATIONS ---
   const derivedItemWeightOz = items.reduce(
@@ -333,8 +447,7 @@ export default function NetSuiteOrderDetail() {
   const shippingWithZeroCost = { ...shipping, shippingCost: 0 };
   const grandTotal = Number(
     (
-      computedSubtotal +
-      Number(processingFeesPreview.totalProcessingFee || 0)
+      computedSubtotal + Number(processingFeesPreview.totalProcessingFee || 0)
     ).toFixed(2),
   );
 
@@ -417,7 +530,9 @@ export default function NetSuiteOrderDetail() {
 
     setIsProcessing(true);
     try {
-      const actionPromise = dispatch(createOrder(getCreationPayload())).unwrap();
+      const actionPromise = dispatch(
+        createOrder(getCreationPayload()),
+      ).unwrap();
 
       toast.promise(actionPromise, {
         loading: "Saving to COBRA Database...",
@@ -444,7 +559,6 @@ export default function NetSuiteOrderDetail() {
     let newCobraOrder;
 
     try {
-      // COBRA DB only — NetSuite fulfillment sync triggers automatically upon ShipStation label creation
       const pickedAtIso = shipmentCreatedAt
         ? new Date(shipmentCreatedAt).toISOString()
         : new Date().toISOString();
@@ -586,12 +700,188 @@ export default function NetSuiteOrderDetail() {
           />
 
           <NetSuiteOrderMetadataBar
+            netSuiteId={loadedRecord?.id || id}
             legacyNumber={mockCurrentOrder.legacyNumber}
             orderSource={mockCurrentOrder.orderSource}
             customerName={mockCurrentOrder.customer?.customerName}
             divisionName={mockCurrentOrder.division?.divisionName}
             recordType={isTransfer ? "transferOrder" : "salesOrder"}
           />
+
+          {/* Matched Transfer SKU Inventory Details */}
+          {transferInventoryMatches.length > 0 && (
+            <div className="bg-white/75 backdrop-blur-2xl border border-indigo-200/80 rounded-3xl p-5 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-indigo-100">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
+                    <ArrowLeftRight size={16} />
+                  </div>
+                  <div>
+                    <h3 className="text-xs font-black uppercase tracking-widest text-slate-900">
+                      Matched Transfer SKU Inventory
+                    </h3>
+                    <p className="text-[11px] font-medium text-slate-500">
+                      {transferInventoryMatches.length} line{" "}
+                      {transferInventoryMatches.length === 1 ? "item" : "items"}{" "}
+                      matched against COBRA inventory Transfer SKU
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                {transferInventoryMatches.map(({ line, inventory: inv }) => {
+                  const invWeightOz = Number(inv.weight) || 0;
+                  const wLbs = Math.floor(invWeightOz / 16);
+                  const wOz = Number((invWeightOz % 16).toFixed(2));
+                  const conv =
+                    Number(inv.transferConversion) > 0
+                      ? Number(inv.transferConversion)
+                      : 1;
+                  const origQty = Number(line.originalQty ?? line.qty) || 0;
+
+                  return (
+                    <div
+                      key={`${line.id}-${inv._id}`}
+                      className="bg-indigo-50/40 border border-indigo-200/70 rounded-2xl p-4 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] font-mono font-black uppercase px-2 py-0.5 rounded-md bg-slate-900 text-brand-gold">
+                              SKU: {inv.productCode || inv.sku}
+                            </span>
+                            {inv.corporateSku && (
+                              <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700">
+                                Corp: {inv.corporateSku}
+                              </span>
+                            )}
+                            <span className="inline-flex items-center gap-1 text-[10px] font-mono font-black uppercase px-2 py-0.5 rounded-md bg-indigo-600 text-white">
+                              <ArrowLeftRight size={10} /> Transfer:{" "}
+                              {inv.transferSku} (÷ {conv})
+                            </span>
+                            <span
+                              className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-md border ${
+                                inv.status === "Active"
+                                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                  : "bg-amber-50 text-amber-700 border-amber-200"
+                              }`}
+                            >
+                              {inv.status || "Active"}
+                            </span>
+                          </div>
+
+                          <p className="text-sm font-black text-slate-900 mt-1.5">
+                            {inv.description || inv.itemName}
+                          </p>
+                          {inv.description2 && (
+                            <p className="text-xs font-medium text-slate-500">
+                              {inv.description2}
+                            </p>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/inventory/${inv._id}`)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-slate-900 text-slate-700 hover:text-brand-gold border border-slate-200 hover:border-slate-900 text-[10px] font-black uppercase tracking-widest transition-all shrink-0 cursor-pointer"
+                        >
+                          <span>View Asset</span>
+                          <ExternalLink size={11} />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                        <div className="bg-white border border-slate-200/80 rounded-xl p-2.5">
+                          <p className="text-[9px] font-black uppercase tracking-widest text-indigo-600">
+                            Qty Conversion
+                          </p>
+                          <p className="font-mono font-black text-slate-900 mt-0.5">
+                            {origQty} ÷ {conv} ={" "}
+                            <span className="text-indigo-700">{line.qty}</span>
+                          </p>
+                        </div>
+
+                        <div className="bg-white border border-slate-200/80 rounded-xl p-2.5">
+                          <p className="text-[9px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1">
+                            <Package size={10} /> Available Stock
+                          </p>
+                          <p className="font-mono font-black text-slate-900 mt-0.5">
+                            {inv.available ?? 0}{" "}
+                            <span className="font-sans text-[10px] font-bold text-slate-400">
+                              units (Min: {inv.min ?? 0})
+                            </span>
+                          </p>
+                        </div>
+
+                        <div className="bg-white border border-slate-200/80 rounded-xl p-2.5">
+                          <p className="text-[9px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1">
+                            <Weight size={10} /> Unit Weight
+                          </p>
+                          <p className="font-mono font-black text-slate-900 mt-0.5">
+                            {wLbs} lb {wOz} oz
+                          </p>
+                        </div>
+
+                        <div className="bg-white border border-slate-200/80 rounded-xl p-2.5">
+                          <p className="text-[9px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1">
+                            <Ruler size={10} /> Dimensions
+                          </p>
+                          <p className="font-mono font-black text-slate-900 mt-0.5">
+                            {inv.length || 0} × {inv.width || 0} ×{" "}
+                            {inv.height || 0} in
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1 text-[11px] font-semibold text-slate-600">
+                        <span className="inline-flex items-center gap-1">
+                          <MapPin size={12} className="text-emerald-600" />
+                          Location:{" "}
+                          <strong className="text-slate-800">
+                            {formatLocationsLabel(inv)}
+                          </strong>
+                        </span>
+                        {inv.typePiece && (
+                          <span className="inline-flex items-center gap-1">
+                            <Box size={12} className="text-brand-gold" />
+                            Type:{" "}
+                            <strong className="text-slate-800">
+                              {inv.typePiece}
+                            </strong>
+                          </span>
+                        )}
+                        {inv.hssCode && (
+                          <span className="inline-flex items-center gap-1">
+                            <Tag size={12} className="text-slate-400" />
+                            HSS:{" "}
+                            <strong className="font-mono text-slate-800">
+                              {inv.hssCode}
+                            </strong>
+                          </span>
+                        )}
+                        <span>
+                          Price:{" "}
+                          <strong className="font-mono text-slate-800">
+                            ${Number(inv.price || 0).toFixed(2)}
+                          </strong>
+                        </span>
+                        {inv.unitCost !== undefined &&
+                          inv.unitCost !== null && (
+                            <span>
+                              Unit Cost:{" "}
+                              <strong className="font-mono text-slate-800">
+                                ${Number(inv.unitCost || 0).toFixed(2)}
+                              </strong>
+                            </span>
+                          )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
             <OrderStatusPanel
