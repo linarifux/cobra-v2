@@ -60,7 +60,7 @@ const processingChargeSchema = new mongoose.Schema(
       min: 0,
     },
     // Cost of a physical wooden pallet
-    palletFees: {
+    suppliedPalletFeeRate: {
       type: Number,
       default: 0.0,
       min: 0,
