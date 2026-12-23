@@ -5,6 +5,8 @@ const netSuiteOrderItemSchema = new mongoose.Schema(
   {
     sku: { type: String, required: true }, // COBRA SKU or item.item.refName
     corporateSku: { type: String, default: '' }, // Raw NetSuite item.item.refName
+    transferSku: { type: String, default: '' }, // Transfer SKU mapping
+    transferConversion: { type: Number, default: 1, min: 0 }, // Divisor for transfer quantity conversion
     orderLine: { type: Number }, // NetSuite line number (for exact Item Fulfillment matching)
     netSuiteItemId: { type: String, default: '' }, // NetSuite internal item.id
     name: { type: String, required: true }, // Maps to: item.description
@@ -176,8 +178,10 @@ const netSuiteOrderSchema = new mongoose.Schema(
       rushFee: { type: Number, default: 0 },
       internationalFee: { type: Number, default: 0 },
       palletFee: { type: Number, default: 0 },
+      suppliedPalletFeeRate: { type: Number, default: 0 }, // Cost of a physical wooden pallet
       totalProcessingFee: { type: Number, default: 0 },
     },
+
 
     // Integration with the Carrier module & ShipStation Rate Browser
     shippingDetails: {
@@ -236,7 +240,8 @@ netSuiteOrderSchema.pre('save', function () {
   if (this.items && this.items.length > 0) {
     this.subtotal = round2(
       this.items.reduce(
-        (acc, item) => acc + (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0),
+        (acc, item) =>
+          acc + (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0),
         0,
       ),
     );
@@ -253,7 +258,8 @@ netSuiteOrderSchema.pre('save', function () {
         (this.processingFees.cartonSurcharge || 0) +
         (this.processingFees.rushFee || 0) +
         (this.processingFees.internationalFee || 0) +
-        (this.processingFees.palletFee || 0),
+        (this.processingFees.palletFee || 0) +
+        (this.processingFees.suppliedPalletFeeRate || 0),
     );
   }
 

@@ -833,6 +833,10 @@ export default function OrderDetailsPage() {
       config.palletProcessingFee !== undefined
         ? Number(config.palletProcessingFee)
         : 0;
+    const cfgSuppliedPalletFee =
+      config.suppliedPalletFeeRate !== undefined
+        ? Number(config.suppliedPalletFeeRate)
+        : 0;
     const cfgRush =
       config.rushSurcharge !== undefined ? Number(config.rushSurcharge) : 0;
     const cfgIntl =
@@ -864,6 +868,7 @@ export default function OrderDetailsPage() {
     const pieceSurcharge = piecesCount * cfgPiece;
     const cartonSurcharge = cartonCount * cfgCarton;
     const palletFee = palletCount * cfgPallet;
+    const suppliedPalletFeeRate = palletCount * cfgSuppliedPalletFee;
 
     const rushFee = isRushOrder ? cfgRush : 0;
     const isLocalIntl =
@@ -881,6 +886,7 @@ export default function OrderDetailsPage() {
       pieceSurcharge +
       cartonSurcharge +
       palletFee +
+      suppliedPalletFeeRate +
       rushFee +
       internationalFee;
 
@@ -892,6 +898,7 @@ export default function OrderDetailsPage() {
       pieceSurcharge,
       cartonSurcharge,
       palletFee,
+      suppliedPalletFeeRate,
       rushFee,
       internationalFee,
       totalProcessingFee,
@@ -3170,6 +3177,7 @@ export default function OrderDetailsPage() {
             processingStatus={processingStatus}
           />
         </div>
+
 
         <div className="space-y-6">
           {canSplitOrder && (

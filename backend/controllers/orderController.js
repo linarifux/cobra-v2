@@ -163,6 +163,10 @@ const calculateProcessingFees = async (orderData) => {
     config.palletProcessingFee !== undefined
       ? Number(config.palletProcessingFee)
       : 0;
+  const cfgSuppliedPalletFee =
+    config.suppliedPalletFeeRate !== undefined
+      ? Number(config.suppliedPalletFeeRate)
+      : 0;
   const cfgRush =
     config.rushSurcharge !== undefined ? Number(config.rushSurcharge) : 0;
   const cfgIntl =
@@ -180,6 +184,7 @@ const calculateProcessingFees = async (orderData) => {
     rushFee: 0,
     internationalFee: 0,
     palletFee: 0,
+    suppliedPalletFeeRate: 0,
     totalProcessingFee: 0,
   };
 
@@ -221,9 +226,10 @@ const calculateProcessingFees = async (orderData) => {
   const cartonCount = orderData.shippingDetails?.cartoons || 0;
   fees.cartonSurcharge = cartonCount * cfgCarton;
 
-  // 7. Pallets
+  // 7. Pallets (Processing Fee + Supplied Physical Wood Pallet Fee)
   const palletCount = orderData.shippingDetails?.pallets || 0;
   fees.palletFee = palletCount * cfgPallet;
+  fees.suppliedPalletFeeRate = palletCount * cfgSuppliedPalletFee;
 
   // 8. Toggles
   fees.rushFee = orderData.isRushOrder ? cfgRush : 0;
@@ -238,6 +244,7 @@ const calculateProcessingFees = async (orderData) => {
   fees.pieceSurcharge = round2(fees.pieceSurcharge);
   fees.cartonSurcharge = round2(fees.cartonSurcharge);
   fees.palletFee = round2(fees.palletFee);
+  fees.suppliedPalletFeeRate = round2(fees.suppliedPalletFeeRate);
   fees.rushFee = round2(fees.rushFee);
   fees.internationalFee = round2(fees.internationalFee);
 
@@ -250,7 +257,8 @@ const calculateProcessingFees = async (orderData) => {
       fees.cartonSurcharge +
       fees.rushFee +
       fees.internationalFee +
-      fees.palletFee,
+      fees.palletFee +
+      fees.suppliedPalletFeeRate,
   );
 
   return fees;
@@ -289,9 +297,14 @@ const generateOrderNumber = async (OrderModel) => {
   return `COB-${currentYear}-${paddedSequence}`;
 };
 
-// Helper to match both native COBRA SKU and NetSuite corporateSku
+// Helper to match native COBRA SKU, productCode, NetSuite corporateSku, and transferSku
 const buildInventorySkuFilter = (sku, customer) => ({
-  $or: [{ sku }, { corporateSku: sku }],
+  $or: [
+    { sku },
+    { productCode: sku },
+    { corporateSku: sku },
+    { transferSku: sku },
+  ],
   customer: customer?._id || customer,
 });
 
@@ -493,7 +506,7 @@ export const createOrder = catchAsync(async (req, res, next) => {
     }
   }
 
-  // --- INVENTORY DEDUCTION (Matches both COBRA sku and NetSuite corporateSku) ---
+  // --- INVENTORY DEDUCTION (Matches COBRA sku, productCode, corporateSku & transferSku) ---
   if (order.items && order.items.length > 0) {
     try {
       await Promise.all(
@@ -552,6 +565,7 @@ export const getAllOrders = catchAsync(async (req, res, next) => {
     filter.$or = [
       { orderNumber: { $regex: req.query.search, $options: 'i' } },
       { legacyNumber: { $regex: req.query.search, $options: 'i' } },
+      { netSuiteId: { $regex: req.query.search, $options: 'i' } },
       {
         'shipstationDetails.externalShipmentId': {
           $regex: req.query.search,

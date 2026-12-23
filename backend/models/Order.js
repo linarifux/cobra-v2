@@ -4,6 +4,8 @@ const orderItemSchema = new mongoose.Schema(
   {
     sku: { type: String, required: true },
     corporateSku: { type: String, default: '' },
+    transferSku: { type: String, default: '' },
+    transferConversion: { type: Number, default: 1, min: 0 },
     orderLine: { type: Number },
     netSuiteItemId: { type: String, default: '' },
     name: { type: String, required: true },
@@ -30,6 +32,13 @@ const orderSchema = new mongoose.Schema(
       unique: true,
       sparse: true,
       trim: true,
+    },
+
+    netSuiteId: {
+      type: String,
+      required: false,
+      trim: true,
+      default: '',
     },
 
     // The 3PL Client/Brand
@@ -140,6 +149,7 @@ const orderSchema = new mongoose.Schema(
       rushFee: { type: Number, default: 0 },
       internationalFee: { type: Number, default: 0 },
       palletFee: { type: Number, default: 0 },
+      suppliedPalletFeeRate: { type: Number, default: 0 }, // Cost of a physical wooden pallet
       totalProcessingFee: { type: Number, default: 0 },
     },
 
@@ -195,7 +205,8 @@ orderSchema.pre('save', function () {
   if (this.items && this.items.length > 0) {
     this.subtotal = round2(
       this.items.reduce(
-        (acc, item) => acc + (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0),
+        (acc, item) =>
+          acc + (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0),
         0,
       ),
     );
@@ -212,7 +223,8 @@ orderSchema.pre('save', function () {
         (this.processingFees.cartonSurcharge || 0) +
         (this.processingFees.rushFee || 0) +
         (this.processingFees.internationalFee || 0) +
-        (this.processingFees.palletFee || 0),
+        (this.processingFees.palletFee || 0) +
+        (this.processingFees.suppliedPalletFeeRate || 0),
     );
   }
 

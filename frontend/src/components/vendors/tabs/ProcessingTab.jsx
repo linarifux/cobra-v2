@@ -2,11 +2,19 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Loader2, Save, ShieldAlert, FileText, Settings2, Calculator } from 'lucide-react';
 import { toast } from 'sonner';
-import ChargeList from './ChargeList'; 
+import ChargeList from './ChargeList';
 
 // Redux Actions
-import { fetchProcessingChargesByCustomer, updateProcessingCharge, createProcessingCharge } from '../../../store/slices/processingChargeSlice';
-import { fetchReceivingChargesByCustomer, updateReceivingCharge, createReceivingCharge } from '../../../store/slices/receivingChargeSlice';
+import {
+  fetchProcessingChargesByCustomer,
+  updateProcessingCharge,
+  createProcessingCharge,
+} from '../../../store/slices/processingChargeSlice';
+import {
+  fetchReceivingChargesByCustomer,
+  updateReceivingCharge,
+  createReceivingCharge,
+} from '../../../store/slices/receivingChargeSlice';
 
 // Map structure containing exact rule definitions.
 const CHARGE_MAP = [
@@ -17,7 +25,8 @@ const CHARGE_MAP = [
   { id: 'packageSurcharge', name: 'Package Surcharge', ruleFn: (v) => `$${v} per package over 1.` },
   { id: 'pieceSurcharge', name: 'Piece Surcharge', ruleFn: (v) => `$${v} per piece.` },
   { id: 'cartonSurcharge', name: 'Carton Surcharge', ruleFn: (v) => `$${v} per carton.` },
-  { id: 'palletProcessingFee', name: 'Pallet Processing Fee', ruleFn: (v) => `$${v} per pallet fee.` },
+  { id: 'palletProcessingFee', name: 'Pallet Processing Fee', ruleFn: (v) => `$${v} per pallet processing fee.` },
+  { id: 'suppliedPalletFeeRate', name: 'Supplied Pallet Fee Rate', ruleFn: (v) => `$${v} per supplied physical wooden pallet.` },
   { id: 'rushSurcharge', name: 'Rush Surcharge', ruleFn: (v) => `Applied if 'Rush' status toggle is active ($${v}).` },
   { id: 'internationalSurcharge', name: 'International Surcharge', ruleFn: (v) => `Applied if 'Intl' status toggle is active ($${v}).` },
 ];
@@ -28,16 +37,16 @@ const RECEIVING_CHARGE_MAP = [
   { id: 'overageRatePerPound', name: 'Overage Rate Per Pound', ruleFn: (v) => `Fee per pound over the weight allowance ($${v}).` },
   { id: 'weightOfPallet', name: 'Standard Pallet Weight', ruleFn: (v) => `Weight of an empty pallet added to total shipping weight (${Number(v || 0).toFixed(0)} lbs).` },
   { id: 'palletProcessingFeeRate', name: 'Pallet Processing Fee Rate', ruleFn: (v) => `Processing fee for client-provided pallets ($${v}).` },
-  { id: 'suppliedPalletFeeRate', name: 'Supplied Pallet Fee Rate', ruleFn: (v) => `Fee for pallets provided to the client ($${v}).` }
+  { id: 'suppliedPalletFeeRate', name: 'Supplied Pallet Fee Rate', ruleFn: (v) => `Fee for pallets provided to the client ($${v}).` },
 ];
 
 export default function ProcessingTab({ customerData }) {
   const dispatch = useDispatch();
-  
+
   // Navigation State
   const [activeMainTab, setActiveMainTab] = useState('Processing');
-  const [activeSubView, setActiveSubView] = useState('Form'); 
-  
+  const [activeSubView, setActiveSubView] = useState('Form');
+
   const [isSaving, setIsSaving] = useState(false);
 
   // Simulation State for Receiving Calculator
@@ -46,92 +55,123 @@ export default function ProcessingTab({ customerData }) {
   const [simPPF, setSimPPF] = useState(2);
   const [simPallet, setSimPallet] = useState(0);
 
-  const targetCustomerId = typeof customerData === 'object' ? customerData?._id : customerData;
+  const targetCustomerId =
+    typeof customerData === 'object' ? customerData?._id : customerData;
 
-  const { user } = useSelector(state => state.auth);
-  const { items: globalCharges = [], status: processingStatus } = useSelector(state => state.processingCharges);
-  const { items: globalReceiving = [], status: receivingStatus } = useSelector(state => state.receivingCharges);
-  
+  const { user } = useSelector((state) => state.auth);
+  const { items: globalCharges = [], status: processingStatus } = useSelector(
+    (state) => state.processingCharges,
+  );
+  const { items: globalReceiving = [], status: receivingStatus } = useSelector(
+    (state) => state.receivingCharges,
+  );
+
   // Initialize with mapped arrays to ensure fields always render even if API is empty
-  const [processingCharges, setProcessingCharges] = useState(() => CHARGE_MAP.map(c => ({...c, value: ''})));
-  const [receivingCharges, setReceivingCharges] = useState(() => RECEIVING_CHARGE_MAP.map(c => ({...c, value: ''})));
+  const [processingCharges, setProcessingCharges] = useState(() =>
+    CHARGE_MAP.map((c) => ({ ...c, value: '' })),
+  );
+  const [receivingCharges, setReceivingCharges] = useState(() =>
+    RECEIVING_CHARGE_MAP.map((c) => ({ ...c, value: '' })),
+  );
 
   const isOrderPortal = user?.portal === 'order';
   const isSuperUser = user?.role === 'super_user';
-  const hasWriteAccess = !isOrderPortal && ['super_admin', 'admin', 'staff'].includes(user?.role);
+  const hasWriteAccess =
+    !isOrderPortal && ['super_admin', 'admin', 'staff'].includes(user?.role);
   const hasReadAccess = hasWriteAccess || (isOrderPortal && isSuperUser);
 
   useEffect(() => {
     if (targetCustomerId) {
       dispatch(fetchProcessingChargesByCustomer(targetCustomerId));
-      dispatch(fetchReceivingChargesByCustomer(targetCustomerId)); // Updated to new fetch thunk
+      dispatch(fetchReceivingChargesByCustomer(targetCustomerId));
     }
   }, [targetCustomerId, dispatch]);
 
   useEffect(() => {
     const activeConfig = globalCharges.length > 0 ? globalCharges[0] : null;
-    const mappedUIArray = CHARGE_MAP.map(field => ({
+    const mappedUIArray = CHARGE_MAP.map((field) => ({
       id: field.id,
       name: field.name,
-      ruleFn: field.ruleFn, 
-      value: activeConfig && activeConfig[field.id] !== undefined && activeConfig[field.id] !== null
-        ? Number(activeConfig[field.id]).toFixed(2) 
-        : ''
+      ruleFn: field.ruleFn,
+      value:
+        activeConfig &&
+        activeConfig[field.id] !== undefined &&
+        activeConfig[field.id] !== null
+          ? Number(activeConfig[field.id]).toFixed(2)
+          : '',
     }));
     setProcessingCharges(mappedUIArray);
   }, [globalCharges]);
 
   useEffect(() => {
     const activeConfig = globalReceiving.length > 0 ? globalReceiving[0] : null;
-    const mappedUIArray = RECEIVING_CHARGE_MAP.map(field => ({
+    const mappedUIArray = RECEIVING_CHARGE_MAP.map((field) => ({
       id: field.id,
       name: field.name,
-      ruleFn: field.ruleFn, 
-      value: activeConfig && activeConfig[field.id] !== undefined && activeConfig[field.id] !== null
-        ? (field.id === 'baseWeightAllowance' || field.id === 'weightOfPallet')
-          ? Number(activeConfig[field.id]).toString()
-          : Number(activeConfig[field.id]).toFixed(2) 
-        : ''
+      ruleFn: field.ruleFn,
+      value:
+        activeConfig &&
+        activeConfig[field.id] !== undefined &&
+        activeConfig[field.id] !== null
+          ? field.id === 'baseWeightAllowance' || field.id === 'weightOfPallet'
+            ? Number(activeConfig[field.id]).toString()
+            : Number(activeConfig[field.id]).toFixed(2)
+          : '',
     }));
     setReceivingCharges(mappedUIArray);
   }, [globalReceiving]);
 
   const handleReceivingValueChange = (id, newValue) => {
-    setReceivingCharges(receivingCharges.map(c => c.id === id ? { ...c, value: newValue } : c));
+    setReceivingCharges(
+      receivingCharges.map((c) =>
+        c.id === id ? { ...c, value: newValue } : c,
+      ),
+    );
   };
 
   const handleSaveConfiguration = async () => {
-    if (!hasWriteAccess) return toast.error("You do not have permission to modify pricing.");
-    if (!targetCustomerId) return toast.error("No active customer assigned to this division.");
-    
+    if (!hasWriteAccess)
+      return toast.error('You do not have permission to modify pricing.');
+    if (!targetCustomerId)
+      return toast.error('No active customer assigned to this division.');
+
     setIsSaving(true);
-    
+
     try {
       if (activeMainTab === 'Processing') {
         const payload = { customer: targetCustomerId };
-        processingCharges.forEach(charge => {
+        processingCharges.forEach((charge) => {
           payload[charge.id] = charge.value === '' ? 0 : Number(charge.value);
         });
-        
+
         if (globalCharges.length > 0) {
-          await dispatch(updateProcessingCharge({ id: globalCharges[0]._id, chargeData: payload })).unwrap();
+          await dispatch(
+            updateProcessingCharge({
+              id: globalCharges[0]._id,
+              chargeData: payload,
+            }),
+          ).unwrap();
         } else {
           await dispatch(createProcessingCharge(payload)).unwrap();
         }
-        toast.success("Processing pricing successfully updated.");
-
+        toast.success('Processing pricing successfully updated.');
       } else if (activeMainTab === 'Receiving') {
         const payload = { customer: targetCustomerId };
-        receivingCharges.forEach(charge => {
+        receivingCharges.forEach((charge) => {
           payload[charge.id] = charge.value === '' ? 0 : Number(charge.value);
         });
 
         if (globalReceiving.length > 0) {
-          await dispatch(updateReceivingCharge({ id: globalReceiving[0]._id, updateData: payload })).unwrap();
+          await dispatch(
+            updateReceivingCharge({
+              id: globalReceiving[0]._id,
+              updateData: payload,
+            }),
+          ).unwrap();
         } else {
           await dispatch(createReceivingCharge(payload)).unwrap();
         }
-        toast.success("Receiving pricing successfully updated.");
+        toast.success('Receiving pricing successfully updated.');
       }
     } catch (error) {
       toast.error(`Failed to save configuration: ${error}`);
@@ -142,7 +182,8 @@ export default function ProcessingTab({ customerData }) {
 
   // --- Dynamic Simulator Calculation ---
   const simulationTotal = useMemo(() => {
-    const getRate = (id) => Number(receivingCharges.find(c => c.id === id)?.value || 0);
+    const getRate = (id) =>
+      Number(receivingCharges.find((c) => c.id === id)?.value || 0);
 
     const baseRate = getRate('baseRatePerLineItem');
     const allowance = getRate('baseWeightAllowance');
@@ -151,13 +192,14 @@ export default function ProcessingTab({ customerData }) {
     const ppfRate = getRate('palletProcessingFeeRate');
     const palletRate = getRate('suppliedPalletFeeRate');
 
-    // Calculate dynamic payload weight including standard pallet weight additions
     const totalPallets = simPPF + simPallet;
-    const combinedWeight = simWeight + (totalPallets * palletWeight);
+    const combinedWeight = simWeight + totalPallets * palletWeight;
 
     const baseTotal = baseRate * simLineItems;
-    // Apply overage rate to the combined weight of products + pallets
-    const overageTotal = combinedWeight >= allowance ? (combinedWeight - allowance) * overageRate : 0;
+    const overageTotal =
+      combinedWeight >= allowance
+        ? (combinedWeight - allowance) * overageRate
+        : 0;
     const ppfTotal = ppfRate * simPPF;
     const palletTotal = palletRate * simPallet;
 
@@ -169,7 +211,9 @@ export default function ProcessingTab({ customerData }) {
       <div className="flex flex-col items-center justify-center py-20 text-slate-500 bg-white/40 rounded-3xl border border-white/60">
         <ShieldAlert size={48} className="mb-4 text-slate-300" />
         <h2 className="text-lg font-black text-slate-700">Access Restricted</h2>
-        <p className="text-xs font-medium">You do not have the required permissions to view processing fees.</p>
+        <p className="text-xs font-medium">
+          You do not have the required permissions to view processing fees.
+        </p>
       </div>
     );
   }
@@ -182,12 +226,19 @@ export default function ProcessingTab({ customerData }) {
       </h3>
       <div className="space-y-4">
         {chargesData.map((item, idx) => {
-          const displayVal = item.value !== '' && !isNaN(item.value) 
-            ? (item.id === 'baseWeightAllowance' || item.id === 'weightOfPallet') ? Number(item.value).toFixed(0) : Number(item.value).toFixed(2) 
-            : '0';
-          
+          const displayVal =
+            item.value !== '' && !isNaN(item.value)
+              ? item.id === 'baseWeightAllowance' ||
+                item.id === 'weightOfPallet'
+                ? Number(item.value).toFixed(0)
+                : Number(item.value).toFixed(2)
+              : '0';
+
           return (
-            <div key={idx} className="flex gap-4 p-4 bg-white/50 border border-white/80 rounded-2xl shadow-sm hover:shadow transition-all">
+            <div
+              key={idx}
+              className="flex gap-4 p-4 bg-white/50 border border-white/80 rounded-2xl shadow-sm hover:shadow transition-all"
+            >
               <div className="flex-shrink-0 mt-0.5">
                 <div className="w-1.5 h-1.5 rounded-full bg-blue-500 mt-2"></div>
               </div>
@@ -204,24 +255,27 @@ export default function ProcessingTab({ customerData }) {
     </div>
   );
 
-  const isDataLoading = processingStatus === 'loading' || receivingStatus === 'loading';
-  const inputClass = "w-full bg-white/60 border border-slate-200 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 rounded-lg px-3 py-2.5 text-sm font-bold text-slate-800 outline-none transition-all placeholder:text-slate-400 text-center";
+  const isDataLoading =
+    processingStatus === 'loading' || receivingStatus === 'loading';
+  const inputClass =
+    'w-full bg-white/60 border border-slate-200 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 rounded-lg px-3 py-2.5 text-sm font-bold text-slate-800 outline-none transition-all placeholder:text-slate-400 text-center';
 
   return (
     <div className="space-y-6">
-      
       {/* Top Action Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex gap-2 p-1 bg-white/40 border border-white/60 rounded-xl w-fit shadow-sm backdrop-blur-md">
-          {['Processing', 'Receiving'].map(tab => (
-            <button 
-              key={tab} 
+          {['Processing', 'Receiving'].map((tab) => (
+            <button
+              key={tab}
               onClick={() => {
                 setActiveMainTab(tab);
-                setActiveSubView('Form'); 
+                setActiveSubView('Form');
               }}
               className={`px-5 py-2 rounded-lg text-xs font-black uppercase tracking-widest transition-all ${
-                activeMainTab === tab ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-700'
+                activeMainTab === tab
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-500 hover:text-slate-700'
               }`}
             >
               {tab} Charges
@@ -230,12 +284,16 @@ export default function ProcessingTab({ customerData }) {
         </div>
 
         {activeSubView === 'Form' && hasWriteAccess && (
-          <button 
+          <button
             onClick={handleSaveConfiguration}
             disabled={isSaving || isDataLoading}
             className="flex items-center gap-2 px-6 py-2.5 bg-brand-gold text-white rounded-xl text-xs font-black uppercase tracking-widest shadow-lg shadow-brand-gold/20 hover:scale-105 transition-all active:scale-95 disabled:opacity-50 disabled:hover:scale-100"
           >
-            {isSaving ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
+            {isSaving ? (
+              <Loader2 size={16} className="animate-spin" />
+            ) : (
+              <Save size={16} />
+            )}
             Save Configuration
           </button>
         )}
@@ -243,18 +301,22 @@ export default function ProcessingTab({ customerData }) {
 
       {/* Sub-View Toggles */}
       <div className="flex items-center gap-3 border-b border-slate-200/60 pb-3">
-        <button 
+        <button
           onClick={() => setActiveSubView('Form')}
           className={`flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-black uppercase tracking-widest transition-colors rounded-lg ${
-            activeSubView === 'Form' ? 'bg-slate-900 text-white' : 'text-slate-500 hover:bg-slate-100'
+            activeSubView === 'Form'
+              ? 'bg-slate-900 text-white'
+              : 'text-slate-500 hover:bg-slate-100'
           }`}
         >
           <Settings2 size={14} /> Pricing Form
         </button>
-        <button 
+        <button
           onClick={() => setActiveSubView('Rules')}
           className={`flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-black uppercase tracking-widest transition-colors rounded-lg ${
-            activeSubView === 'Rules' ? 'bg-slate-900 text-white' : 'text-slate-500 hover:bg-slate-100'
+            activeSubView === 'Rules'
+              ? 'bg-slate-900 text-white'
+              : 'text-slate-500 hover:bg-slate-100'
           }`}
         >
           <FileText size={14} /> Calculation Rules
@@ -267,50 +329,76 @@ export default function ProcessingTab({ customerData }) {
           <Loader2 size={32} className="animate-spin text-brand-gold" />
         </div>
       ) : (
-        <div className={(!hasWriteAccess && activeSubView === 'Form') ? "pointer-events-none opacity-90" : ""}>
-          
+        <div
+          className={
+            !hasWriteAccess && activeSubView === 'Form'
+              ? 'pointer-events-none opacity-90'
+              : ''
+          }
+        >
           {/* Processing Route */}
-          {activeMainTab === 'Processing' && (
-            activeSubView === 'Form' ? (
-              <ChargeList 
-                title="Processing Fees Breakdown" 
-                charges={processingCharges} 
-                setCharges={setProcessingCharges} 
+          {activeMainTab === 'Processing' &&
+            (activeSubView === 'Form' ? (
+              <ChargeList
+                title="Processing Fees Breakdown"
+                charges={processingCharges}
+                setCharges={setProcessingCharges}
               />
             ) : (
               <RulesCard title="Processing" chargesData={processingCharges} />
-            )
-          )}
+            ))}
 
           {/* Receiving Route */}
-          {activeMainTab === 'Receiving' && (
-            activeSubView === 'Form' ? (
+          {activeMainTab === 'Receiving' &&
+            (activeSubView === 'Form' ? (
               <div className="space-y-8">
-                
                 {/* --- Grid Layout for Receiving Configuration Rates --- */}
                 <div className="space-y-4">
-                  <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Receiving Configuration Rates</h3>
-                  
+                  <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                    Receiving Configuration Rates
+                  </h3>
+
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {receivingCharges.map((charge) => (
-                      <div key={charge.id} className="flex justify-between items-center p-4 bg-white/50 rounded-xl border border-white/50 shadow-sm transition-all hover:bg-white/80">
-                        <p className="font-bold text-sm text-slate-800">{charge.name}</p>
+                      <div
+                        key={charge.id}
+                        className="flex justify-between items-center p-4 bg-white/50 rounded-xl border border-white/50 shadow-sm transition-all hover:bg-white/80"
+                      >
+                        <p className="font-bold text-sm text-slate-800">
+                          {charge.name}
+                        </p>
                         <div className="flex items-center gap-2 pl-4">
                           <div className="relative">
-                            {charge.id !== 'baseWeightAllowance' && charge.id !== 'weightOfPallet' && (
-                              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold">$</span>
-                            )}
-                            <input 
-                              type="number" 
+                            {charge.id !== 'baseWeightAllowance' &&
+                              charge.id !== 'weightOfPallet' && (
+                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold">
+                                  $
+                                </span>
+                              )}
+                            <input
+                              type="number"
                               step="any"
-                              className={`w-28 bg-white p-2 ${charge.id !== 'baseWeightAllowance' && charge.id !== 'weightOfPallet' ? 'pl-7' : 'pl-3'} rounded-lg text-sm font-bold text-slate-900 border border-slate-200 outline-none focus:ring-2 focus:ring-brand-gold/20 transition-all`} 
-                              value={charge.value} 
-                              onChange={(e) => handleReceivingValueChange(charge.id, e.target.value)}
+                              className={`w-28 bg-white p-2 ${
+                                charge.id !== 'baseWeightAllowance' &&
+                                charge.id !== 'weightOfPallet'
+                                  ? 'pl-7'
+                                  : 'pl-3'
+                              } rounded-lg text-sm font-bold text-slate-900 border border-slate-200 outline-none focus:ring-2 focus:ring-brand-gold/20 transition-all`}
+                              value={charge.value}
+                              onChange={(e) =>
+                                handleReceivingValueChange(
+                                  charge.id,
+                                  e.target.value,
+                                )
+                              }
                               placeholder="0.00"
                             />
                           </div>
-                          {(charge.id === 'baseWeightAllowance' || charge.id === 'weightOfPallet') && (
-                            <span className="text-xs font-bold text-slate-500 ml-1">lbs</span>
+                          {(charge.id === 'baseWeightAllowance' ||
+                            charge.id === 'weightOfPallet') && (
+                            <span className="text-xs font-bold text-slate-500 ml-1">
+                              lbs
+                            </span>
                           )}
                         </div>
                       </div>
@@ -324,39 +412,49 @@ export default function ProcessingTab({ customerData }) {
                     <Calculator size={14} className="text-brand-gold" />
                     Receiving Simulator
                   </h3>
-                  
+
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
                     <div>
-                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 block text-center">Payload Weight (lbs)</label>
-                      <input 
-                        type="number" 
+                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 block text-center">
+                        Payload Weight (lbs)
+                      </label>
+                      <input
+                        type="number"
                         value={simWeight}
                         onChange={(e) => setSimWeight(Number(e.target.value))}
                         className={inputClass}
                       />
                     </div>
                     <div>
-                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 block text-center"># of Line Items</label>
-                      <input 
-                        type="number" 
+                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 block text-center">
+                        # of Line Items
+                      </label>
+                      <input
+                        type="number"
                         value={simLineItems}
-                        onChange={(e) => setSimLineItems(Number(e.target.value))}
+                        onChange={(e) =>
+                          setSimLineItems(Number(e.target.value))
+                        }
                         className={inputClass}
                       />
                     </div>
                     <div>
-                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 block text-center">Incoming PPF</label>
-                      <input 
-                        type="number" 
+                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 block text-center">
+                        Incoming PPF
+                      </label>
+                      <input
+                        type="number"
                         value={simPPF}
                         onChange={(e) => setSimPPF(Number(e.target.value))}
                         className={inputClass}
                       />
                     </div>
                     <div>
-                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 block text-center">Provided Pallet</label>
-                      <input 
-                        type="number" 
+                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5 block text-center">
+                        Provided Pallet
+                      </label>
+                      <input
+                        type="number"
                         value={simPallet}
                         onChange={(e) => setSimPallet(Number(e.target.value))}
                         className={inputClass}
@@ -369,22 +467,35 @@ export default function ProcessingTab({ customerData }) {
                     <div className="flex flex-col gap-1">
                       <div className="flex items-center gap-3">
                         <Calculator size={20} className="text-brand-gold" />
-                        <span className="text-xs font-black text-slate-400 uppercase tracking-widest">Calculated Job Total</span>
+                        <span className="text-xs font-black text-slate-400 uppercase tracking-widest">
+                          Calculated Job Total
+                        </span>
                       </div>
                       <span className="text-[10px] text-slate-500 font-bold ml-8">
-                        Total Billable Wgt: {simWeight + ((simPPF + simPallet) * (Number(receivingCharges.find(c => c.id === 'weightOfPallet')?.value) || 0))} lbs
+                        Total Billable Wgt:{' '}
+                        {simWeight +
+                          (simPPF + simPallet) *
+                            (Number(
+                              receivingCharges.find(
+                                (c) => c.id === 'weightOfPallet',
+                              )?.value,
+                            ) || 0)}{' '}
+                        lbs
                       </span>
                     </div>
                     <span className="text-3xl font-black text-emerald-400 tracking-tight">
-                      ${simulationTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      $
+                      {simulationTotal.toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
                     </span>
                   </div>
                 </div>
               </div>
             ) : (
               <RulesCard title="Receiving" chargesData={receivingCharges} />
-            )
-          )}
+            ))}
         </div>
       )}
     </div>
