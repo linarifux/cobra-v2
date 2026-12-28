@@ -12,7 +12,8 @@ import {
   ShieldCheck,
   LayoutGrid,
   Box,
-  UserCircle 
+  UserCircle,
+  BarChart3
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -25,13 +26,15 @@ function cn(...classes) {
 const navigation = [
   { name: 'Dashboard', href: '/', icon: LayoutDashboard },
   { name: 'Orders', href: '/orders', icon: ShoppingBag },
+  { name: 'Analytics', href: '/analytics', icon: BarChart3 },
   { name: 'Inventory', href: '/inventory', icon: Box },
   { name: 'Receiving', href: '/receiving', icon: Truck },
   { name: 'Customers', href: '/customers', icon: UserCheck },
   // { name: 'Divisions', href: '/divisions', icon: LayoutGrid },
   { name: 'Locations', href: '/locations', icon: ShelvingUnit },
   // { name: 'ShipStation', href: '/shipping', icon: Package },
-  { name: 'Billing', href: '/billing', icon: FileSpreadsheet }, // <-- NEW ROUTE
+  { name: 'Billing', href: '/billing', icon: FileSpreadsheet },
+  
   { name: 'Settings', href: '/settings', icon: Settings },
 ];
 

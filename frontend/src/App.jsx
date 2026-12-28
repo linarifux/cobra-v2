@@ -30,6 +30,7 @@ import AdminUsersPage from './pages/AdminUsersPage';
 import AccountSettingsPage from './pages/AccountSettingsPage';
 import NotFoundPage from './pages/NotFoundPage';
 import DivisionDetail from './pages/DivisionDetail';
+import AnalyticsPage from './pages/AnalyticsPage';
 
 // Forms & Components
 import OrderForm from './components/order/OrderForm';
@@ -42,6 +43,7 @@ import Billing from './pages/Billing';
 import NetSuiteExplorer from './pages/NetSuiteExplorer';
 import NetSuiteOrderDetail from './pages/NetSuiteOrderDetail';
 import NetSuiteCustomerDetail from './pages/NetSuiteCustomerDetail';
+import CustomerAnalyticsPage from './pages/CustomerAnalyticsPage';
 
 /**
  * ProtectedRoute Wrapper
@@ -122,6 +124,10 @@ export default function App() {
               <Route path="/categories" element={<CategoryPage />} />
               
               <Route path="/billing" element={<Billing />} />
+
+              <Route path="/analytics" element={<AnalyticsPage />} />
+              <Route path="/analytics/customer/:customerId" element={<CustomerAnalyticsPage />} />
+              
               <Route path="/receiving" element={<ReceivingOrders />} />
               <Route path="/receiving/:id" element={<ReceivingOrderDetail />} />
               <Route path="/vendors" element={<VendorsPage />} />
