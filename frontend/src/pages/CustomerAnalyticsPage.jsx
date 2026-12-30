@@ -37,6 +37,8 @@ import {
   getStatusColor,
   getAvailableOrderStatuses,
   computeAnalytics,
+  loadSavedTimeframe,
+  saveTimeframe,
 } from '../components/analytics/analyticsUtils';
 import ProcessingFeeBreakdownCard from '../components/analytics/ProcessingFeeBreakdownCard';
 
@@ -71,16 +73,23 @@ export default function CustomerAnalyticsPage() {
   );
 
   // --- FILTERS ---
-  const [activePreset, setActivePreset] = useState('30d');
-  const [startDate, setStartDate] = useState(() => getPresetRange('30d').start);
-  const [endDate, setEndDate] = useState(() => getPresetRange('30d').end);
+  const [initialTimeframe] = useState(() => loadSavedTimeframe());
+  const [activePreset, setActivePreset] = useState(
+    initialTimeframe.activePreset,
+  );
+  const [startDate, setStartDate] = useState(initialTimeframe.startDate);
+  const [endDate, setEndDate] = useState(initialTimeframe.endDate);
   const [selectedDivision, setSelectedDivision] = useState('All');
   const [selectedSource, setSelectedSource] = useState('All');
   const [selectedStatus, setSelectedStatus] = useState('All');
-  const [dateBasis, setDateBasis] = useState('createdAt');
+  const [dateBasis, setDateBasis] = useState(initialTimeframe.dateBasis);
   const [chartMetric, setChartMetric] = useState('pieces');
   const [hoveredBucket, setHoveredBucket] = useState(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+
+  useEffect(() => {
+    saveTimeframe({ activePreset, startDate, endDate, dateBasis });
+  }, [activePreset, startDate, endDate, dateBasis]);
 
   useEffect(() => {
     if (ordersStatus === 'idle') dispatch(fetchOrders());
@@ -359,6 +368,7 @@ export default function CustomerAnalyticsPage() {
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-800">
           <div className="flex flex-wrap items-center gap-1.5">
             {[
+              { id: 'today', label: 'Today' },
               { id: '7d', label: 'Last 7 Days' },
               { id: '30d', label: 'Last 30 Days' },
               { id: 'this_month', label: 'This Month' },

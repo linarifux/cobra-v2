@@ -59,6 +59,9 @@ export const getPresetRange = (preset) => {
   const today = new Date();
   const end = toDateKey(today);
 
+  if (preset === 'today') {
+    return { start: end, end };
+  }
   if (preset === '7d') {
     const start = new Date(today);
     start.setDate(today.getDate() - 6);
@@ -87,6 +90,57 @@ export const getPresetRange = (preset) => {
     end,
   };
 };
+
+const TIMEFRAME_STORAGE_KEY = 'cobra_analytics_timeframe';
+
+export const loadSavedTimeframe = () => {
+  const fallbackRange = getPresetRange('30d');
+  const fallback = {
+    activePreset: '30d',
+    startDate: fallbackRange.start,
+    endDate: fallbackRange.end,
+    dateBasis: 'createdAt',
+  };
+
+  try {
+    const raw = sessionStorage.getItem(TIMEFRAME_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    const preset = parsed?.activePreset || '30d';
+    const dateBasis = parsed?.dateBasis === 'shippedAt' ? 'shippedAt' : 'createdAt';
+
+    if (preset !== 'custom') {
+      const fresh = getPresetRange(preset);
+      return {
+        activePreset: preset,
+        startDate: fresh.start,
+        endDate: fresh.end,
+        dateBasis,
+      };
+    }
+
+    return {
+      activePreset: 'custom',
+      startDate: parsed.startDate || fallbackRange.start,
+      endDate: parsed.endDate || fallbackRange.end,
+      dateBasis,
+    };
+  } catch {
+    return fallback;
+  }
+};
+
+export const saveTimeframe = ({ activePreset, startDate, endDate, dateBasis }) => {
+  try {
+    sessionStorage.setItem(
+      TIMEFRAME_STORAGE_KEY,
+      JSON.stringify({ activePreset, startDate, endDate, dateBasis }),
+    );
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+};
+
 
 export const formatCurrency = (val) =>
   new Intl.NumberFormat('en-US', {
@@ -475,18 +529,6 @@ export const computeAnalytics = ({
 
   const feeBreakdown = [
     {
-      key: 'pieceSurcharge',
-      label: 'Pieces',
-      feeLabel: 'Piece Surcharge',
-      volume: totalUnitsPicked,
-      unit: 'pcs',
-      avgPerOrder: totalUnitsPicked / avgDivisor,
-      amount: feeTotals.pieceSurcharge.amount,
-      orderCount: feeTotals.pieceSurcharge.orderCount,
-      metricLabel: `${totalUnitsPicked.toLocaleString()} total pieces`,
-      highlight: true,
-    },
-    {
       key: 'baseFee',
       label: 'Base Processing',
       feeLabel: 'Base Processing Fee',
@@ -496,6 +538,17 @@ export const computeAnalytics = ({
       amount: feeTotals.baseFee.amount,
       orderCount: feeTotals.baseFee.orderCount,
       metricLabel: `${activeOrdersCount.toLocaleString()} active orders`,
+    },
+    {
+      key: 'pieceSurcharge',
+      label: 'Pieces',
+      feeLabel: 'Piece Surcharge',
+      volume: totalUnitsPicked,
+      unit: 'pcs',
+      avgPerOrder: totalUnitsPicked / avgDivisor,
+      amount: feeTotals.pieceSurcharge.amount,
+      orderCount: feeTotals.pieceSurcharge.orderCount,
+      metricLabel: `${totalUnitsPicked.toLocaleString()} total pieces`,
     },
     {
       key: 'lineItemSurcharge',

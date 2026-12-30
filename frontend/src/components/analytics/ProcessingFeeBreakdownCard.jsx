@@ -73,9 +73,7 @@ export default function ProcessingFeeBreakdownCard({
                 <tr
                   key={row.key}
                   className={
-                    isPieceRow
-                      ? 'bg-amber-50/70 hover:bg-amber-50'
-                      : isZero
+                    isZero
                         ? 'opacity-45 hover:opacity-75'
                         : 'hover:bg-slate-50/80'
                   }

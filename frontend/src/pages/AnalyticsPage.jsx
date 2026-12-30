@@ -37,6 +37,8 @@ import {
   getStatusColor,
   getAvailableOrderStatuses,
   computeAnalytics,
+  loadSavedTimeframe,
+  saveTimeframe,
 } from "../components/analytics/analyticsUtils";
 import ProcessingFeeBreakdownCard from "../components/analytics/ProcessingFeeBreakdownCard";
 
@@ -70,15 +72,22 @@ export default function AnalyticsPage() {
   );
 
   // --- FILTERS ---
-  const [activePreset, setActivePreset] = useState("30d");
-  const [startDate, setStartDate] = useState(() => getPresetRange("30d").start);
-  const [endDate, setEndDate] = useState(() => getPresetRange("30d").end);
+  const [initialTimeframe] = useState(() => loadSavedTimeframe());
+  const [activePreset, setActivePreset] = useState(
+    initialTimeframe.activePreset,
+  );
+  const [startDate, setStartDate] = useState(initialTimeframe.startDate);
+  const [endDate, setEndDate] = useState(initialTimeframe.endDate);
   const [selectedSource, setSelectedSource] = useState("All");
   const [selectedStatus, setSelectedStatus] = useState("All");
-  const [dateBasis, setDateBasis] = useState("createdAt");
+  const [dateBasis, setDateBasis] = useState(initialTimeframe.dateBasis);
   const [chartMetric, setChartMetric] = useState("pieces");
   const [hoveredBucket, setHoveredBucket] = useState(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+
+  useEffect(() => {
+    saveTimeframe({ activePreset, startDate, endDate, dateBasis });
+  }, [activePreset, startDate, endDate, dateBasis]);
 
   useEffect(() => {
     if (ordersStatus === "idle") dispatch(fetchOrders());
@@ -327,6 +336,7 @@ export default function AnalyticsPage() {
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-800">
           <div className="flex flex-wrap items-center gap-1.5">
             {[
+              { id: "today", label: "Today" },
               { id: "7d", label: "Last 7 Days" },
               { id: "30d", label: "Last 30 Days" },
               { id: "this_month", label: "This Month" },
@@ -461,7 +471,7 @@ export default function AnalyticsPage() {
         <div className="bg-slate-900 text-white rounded-3xl p-5 shadow-lg border border-slate-800 flex flex-col justify-between">
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">
-              Processed (No Error)
+              Orders Processed
             </span>
             <ShieldCheck size={16} className="text-emerald-400" />
           </div>
@@ -930,7 +940,7 @@ export default function AnalyticsPage() {
                 <th className="py-3 px-4">Customer</th>
                 <th className="py-3 px-4 text-right">Pieces</th>
                 <th className="py-3 px-4 text-right">Total Orders</th>
-                <th className="py-3 px-4 text-right">Processed (No Error)</th>
+                <th className="py-3 px-4 text-right">Orders Processed</th>
                 <th className="py-3 px-4 text-right">Processing</th>
                 <th className="py-3 px-4 text-right">Shipping</th>
                 <th className="py-3 px-4 text-right">Receiving</th>
