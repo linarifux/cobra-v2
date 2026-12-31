@@ -577,6 +577,8 @@ export const executeNetSuiteOrderFulfillment = async (
   const { netSuiteOrderId, tranId, restEndpointType, shipMethodName } =
     await resolveOrderRecord(rawIdentifier, true);
 
+  const isTransferOrder = restEndpointType === "transferOrder";
+
   const normalizedShipStatus = ["A", "B", "C"].includes(
     String(shipStatus).toUpperCase(),
   )
@@ -590,128 +592,297 @@ export const executeNetSuiteOrderFulfillment = async (
     ...(memo ? { memo } : {}),
   };
 
-  if (Array.isArray(items) && items.length > 0) {
-    // Fetch live order lines from NetSuite so we always match the exact product & orderLine
-    let liveOrderLines = [];
-    try {
-      const liveOrder = await netSuiteService.request(
+  // Fetch both live REST order lines and SuiteQL transactionLine rows (exact SKU + TO outbound line IDs)
+  let liveOrderLines = [];
+  let suiteQlLines = [];
+
+  try {
+    const [liveOrder, lineRows] = await Promise.all([
+      netSuiteService.request(
         "GET",
         `${restEndpointType}/${netSuiteOrderId}`,
         { expandSubResources: "true" },
         null,
         {},
         true,
-      );
-      liveOrderLines = Array.isArray(liveOrder?.item?.items)
-        ? liveOrder.item.items
-        : [];
-    } catch {
-      liveOrderLines = [];
+      ),
+      netSuiteService
+        .querySuiteQL(
+          `SELECT tl.id AS line_id, tl.item AS item_id, i.itemid AS sku, tl.quantity, tl.quantityshiprecv, tl.location
+           FROM transactionLine tl
+           INNER JOIN item i ON i.id = tl.item
+           WHERE tl.transaction = ${parseInt(netSuiteOrderId, 10)}
+             AND tl.item IS NOT NULL
+             AND tl.mainline = 'F'
+           ORDER BY tl.id ASC`,
+          500,
+          0,
+          true,
+        )
+        .catch(() => ({ items: [] })),
+    ]);
+
+    liveOrderLines = Array.isArray(liveOrder?.item?.items)
+      ? liveOrder.item.items
+      : [];
+    suiteQlLines = Array.isArray(lineRows?.items) ? lineRows.items : [];
+  } catch {
+    liveOrderLines = [];
+    suiteQlLines = [];
+  }
+
+  const normalizeKey = (val) => String(val || "").trim().toLowerCase();
+
+  const skuByItemId = new Map();
+  suiteQlLines.forEach((row) => {
+    if (row?.item_id && row?.sku) {
+      skuByItemId.set(String(row.item_id).trim(), String(row.sku).trim());
     }
+  });
 
-    const lineByNumber = new Map();
-    const linesByItemId = new Map();
-    const linesByRefName = new Map();
+  const extractSku = (itemId, refName = "") => {
+    const cleanId = String(itemId || "").trim();
+    if (cleanId && skuByItemId.has(cleanId)) return skuByItemId.get(cleanId);
+    const cleanRef = String(refName || "").trim();
+    if (cleanRef.includes(" : ")) return cleanRef.split(" : ").pop().trim();
+    return cleanRef;
+  };
 
-    liveOrderLines.forEach((nsLine) => {
-      const lineNum = Number(nsLine.line);
-      if (Number.isFinite(lineNum)) lineByNumber.set(lineNum, nsLine);
+  // Build canonical fulfillment lines with the EXACT `orderLine` NetSuite's static item sublist expects
+  let normalizedNsLines = [];
 
-      const itemId = nsLine.item?.id ? String(nsLine.item.id).trim() : "";
-      if (itemId) {
-        if (!linesByItemId.has(itemId)) linesByItemId.set(itemId, []);
-        linesByItemId.get(itemId).push(nsLine);
+  if (isTransferOrder) {
+    // On Transfer Orders, outbound fulfillment lines in transactionLine have quantity < 0
+    // and their tl.id is the exact orderLine required by !transform/itemFulfillment
+    const outboundToLines = suiteQlLines.filter(
+      (row) => Number(row.quantity) < 0 && Number.isFinite(Number(row.line_id)),
+    );
+
+    if (outboundToLines.length > 0) {
+      normalizedNsLines = outboundToLines.map((row) => {
+        const fulfillmentOrderLine = Number(row.line_id);
+        const orderedQty = Math.abs(Number(row.quantity) || 0);
+        const fulfilledQty = Math.abs(Number(row.quantityshiprecv) || 0);
+        return {
+          fulfillmentOrderLine,
+          sourceLine: fulfillmentOrderLine - 1,
+          itemId: String(row.item_id || "").trim(),
+          sku: String(row.sku || "").trim(),
+          refName: String(row.sku || "").trim(),
+          orderedQty,
+          fulfilledQty,
+          remainingOpen: Math.max(0, orderedQty - fulfilledQty),
+          locationId: row.location ? Number(row.location) : null,
+        };
+      });
+    } else {
+      // Fallback if SuiteQL returned no outbound rows: TO fulfillment orderLine is REST line + 1
+      normalizedNsLines = liveOrderLines
+        .filter((nsLine) => Number.isFinite(Number(nsLine.line)))
+        .map((nsLine) => {
+          const sourceLine = Number(nsLine.line);
+          const itemId = nsLine.item?.id ? String(nsLine.item.id).trim() : "";
+          const orderedQty = Number(nsLine.quantity) || 0;
+          const fulfilledQty = Number(nsLine.quantityFulfilled) || 0;
+          return {
+            fulfillmentOrderLine: sourceLine + 1,
+            sourceLine,
+            itemId,
+            sku: extractSku(itemId, nsLine.item?.refName),
+            refName: String(nsLine.item?.refName || "").trim(),
+            orderedQty,
+            fulfilledQty,
+            remainingOpen: Math.max(0, orderedQty - fulfilledQty),
+            locationId: nsLine.location?.id ? Number(nsLine.location.id) : null,
+          };
+        });
+    }
+  } else {
+    // Sales Orders: REST line number matches fulfillment orderLine directly
+    normalizedNsLines = liveOrderLines
+      .filter((nsLine) => Number.isFinite(Number(nsLine.line)))
+      .map((nsLine) => {
+        const lineNum = Number(nsLine.line);
+        const itemId = nsLine.item?.id ? String(nsLine.item.id).trim() : "";
+        const orderedQty = Number(nsLine.quantity) || 0;
+        const fulfilledQty = Number(nsLine.quantityFulfilled) || 0;
+        return {
+          fulfillmentOrderLine: lineNum,
+          sourceLine: lineNum,
+          itemId,
+          sku: extractSku(itemId, nsLine.item?.refName),
+          refName: String(nsLine.item?.refName || "").trim(),
+          orderedQty,
+          fulfilledQty,
+          remainingOpen: Math.max(0, orderedQty - fulfilledQty),
+          locationId: nsLine.location?.id ? Number(nsLine.location.id) : null,
+        };
+      });
+  }
+
+  let fulfilledItemsSummary = [];
+
+  if (
+    Array.isArray(items) &&
+    items.length > 0 &&
+    normalizedNsLines.length > 0
+  ) {
+    const byFulfillmentLine = new Map();
+    const bySourceLine = new Map();
+    const byItemId = new Map();
+    const bySku = new Map();
+
+    const registerSkuKey = (key, entry) => {
+      const norm = normalizeKey(key);
+      if (!norm) return;
+      if (!bySku.has(norm)) bySku.set(norm, []);
+      if (!bySku.get(norm).includes(entry)) bySku.get(norm).push(entry);
+    };
+
+    normalizedNsLines.forEach((entry) => {
+      byFulfillmentLine.set(entry.fulfillmentOrderLine, entry);
+      bySourceLine.set(entry.sourceLine, entry);
+
+      if (entry.itemId) {
+        if (!byItemId.has(entry.itemId)) byItemId.set(entry.itemId, []);
+        byItemId.get(entry.itemId).push(entry);
       }
 
-      const refName = String(nsLine.item?.refName || "").trim().toLowerCase();
-      if (refName) {
-        if (!linesByRefName.has(refName)) linesByRefName.set(refName, []);
-        linesByRefName.get(refName).push(nsLine);
-      }
+      registerSkuKey(entry.sku, entry);
+      registerSkuKey(entry.refName, entry);
     });
 
     const resolvedByOrderLine = new Map();
-    const usedLineNums = new Set();
+    const usedLines = new Set();
+
+    const pickUnused = (candidates = []) =>
+      candidates.find(
+        (c) => !usedLines.has(c.fulfillmentOrderLine) && c.remainingOpen > 0,
+      ) ||
+      candidates.find((c) => !usedLines.has(c.fulfillmentOrderLine)) ||
+      candidates[0] ||
+      null;
 
     items.forEach((reqLine) => {
-      let matchedNsLine = null;
+      let matched = null;
 
-      if (
-        reqLine.orderLine !== undefined &&
-        reqLine.orderLine !== null &&
-        lineByNumber.has(Number(reqLine.orderLine))
-      ) {
-        matchedNsLine = lineByNumber.get(Number(reqLine.orderLine));
-      } else if (reqLine.netSuiteItemId) {
-        const candidates =
-          linesByItemId.get(String(reqLine.netSuiteItemId).trim()) || [];
-        matchedNsLine =
-          candidates.find((c) => !usedLineNums.has(Number(c.line))) ||
-          candidates[0] ||
-          null;
-      } else {
-        const skuKey = String(reqLine.corporateSku || reqLine.sku || "")
-          .trim()
-          .toLowerCase();
-        const candidates = linesByRefName.get(skuKey) || [];
-        matchedNsLine =
-          candidates.find((c) => !usedLineNums.has(Number(c.line))) ||
-          candidates[0] ||
-          null;
+      // 1. Match by NetSuite Item ID (most reliable across Sales & Transfer Orders)
+      if (reqLine.netSuiteItemId) {
+        matched = pickUnused(
+          byItemId.get(String(reqLine.netSuiteItemId).trim()),
+        );
       }
 
-      const resolvedOrderLine = matchedNsLine
-        ? Number(matchedNsLine.line)
-        : reqLine.orderLine !== undefined && reqLine.orderLine !== null
-          ? Number(reqLine.orderLine)
-          : null;
+      // 2. Match by SKU (corporateSku -> transferSku -> sku)
+      if (!matched) {
+        const skuCandidates = [
+          reqLine.corporateSku,
+          reqLine.transferSku,
+          reqLine.sku,
+        ].filter(Boolean);
 
-      if (!Number.isFinite(resolvedOrderLine)) return;
-      usedLineNums.add(resolvedOrderLine);
+        for (const candidateSku of skuCandidates) {
+          const hit = pickUnused(bySku.get(normalizeKey(candidateSku)));
+          if (hit) {
+            matched = hit;
+            break;
+          }
+        }
+      }
 
-      const qty = Number(reqLine.quantity) || 0;
-      const receive = reqLine.itemReceive !== false && qty > 0;
+      // 3. Match by orderLine (handles both TO source line e.g. 1 and fulfillment line e.g. 2)
+      if (
+        !matched &&
+        reqLine.orderLine !== undefined &&
+        reqLine.orderLine !== null
+      ) {
+        const reqNum = Number(reqLine.orderLine);
+        matched =
+          bySourceLine.get(reqNum) || byFulfillmentLine.get(reqNum) || null;
+      }
+
+      // Never pass an unverified orderLine to NetSuite's static item sublist
+      if (!matched) return;
+
+      const resolvedOrderLine = matched.fulfillmentOrderLine;
+      usedLines.add(resolvedOrderLine);
+
+      const requestedQty = Number(reqLine.quantity) || 0;
+      const finalQty =
+        matched.orderedQty > 0
+          ? Math.min(requestedQty, matched.remainingOpen)
+          : requestedQty;
+
+      const receive = reqLine.itemReceive !== false && finalQty > 0;
       const lineLocationId =
-        reqLine.locationId ||
-        (matchedNsLine?.location?.id ? Number(matchedNsLine.location.id) : null) ||
-        locationId;
+        reqLine.locationId || matched.locationId || locationId;
 
       resolvedByOrderLine.set(resolvedOrderLine, {
         orderLine: resolvedOrderLine,
         itemReceive: receive,
         ...(receive
           ? {
-              quantity: qty,
-              ...(restEndpointType === "salesOrder" && lineLocationId
+              quantity: finalQty,
+              ...(!isTransferOrder && lineLocationId
                 ? { location: { id: String(lineLocationId) } }
                 : {}),
             }
           : {}),
       });
+
+      if (receive) {
+        fulfilledItemsSummary.push({
+          orderLine: resolvedOrderLine,
+          netSuiteItemId:
+            matched.itemId || String(reqLine.netSuiteItemId || ""),
+          sku:
+            matched.sku ||
+            reqLine.corporateSku ||
+            reqLine.transferSku ||
+            reqLine.sku ||
+            "",
+          quantity: finalQty,
+        });
+      }
     });
 
-    // Explicitly set itemReceive: false on any open NetSuite lines not included above
-    liveOrderLines.forEach((nsLine) => {
-      const lineNum = Number(nsLine.line);
-      if (!Number.isFinite(lineNum) || resolvedByOrderLine.has(lineNum)) return;
-      const ordered = Number(nsLine.quantity) || 0;
-      const fulfilled = Number(nsLine.quantityFulfilled) || 0;
-      if (ordered - fulfilled > 0) {
-        resolvedByOrderLine.set(lineNum, {
-          orderLine: lineNum,
+    const receivingCount = Array.from(resolvedByOrderLine.values()).filter(
+      (l) => l.itemReceive === true,
+    ).length;
+
+    if (receivingCount === 0) {
+      const err = new Error(
+        `No open NetSuite lines on ${tranId} matched the order items (checked netSuiteItemId, SKU, and orderLine).`,
+      );
+      err.status = 400;
+      throw err;
+    }
+
+    // Explicitly mark remaining open lines on the static sublist as itemReceive: false
+    normalizedNsLines.forEach((entry) => {
+      if (resolvedByOrderLine.has(entry.fulfillmentOrderLine)) return;
+      if (entry.remainingOpen > 0) {
+        resolvedByOrderLine.set(entry.fulfillmentOrderLine, {
+          orderLine: entry.fulfillmentOrderLine,
           itemReceive: false,
         });
       }
     });
 
-    const fulfillmentLineItems = Array.from(resolvedByOrderLine.values());
-    if (fulfillmentLineItems.length > 0) {
-      basePayload.item = { items: fulfillmentLineItems };
-    }
+    basePayload.item = { items: Array.from(resolvedByOrderLine.values()) };
+  } else if (normalizedNsLines.length > 0) {
+    fulfilledItemsSummary = normalizedNsLines
+      .filter((entry) => entry.remainingOpen > 0)
+      .map((entry) => ({
+        orderLine: entry.fulfillmentOrderLine,
+        netSuiteItemId: entry.itemId,
+        sku: entry.sku,
+        quantity: entry.remainingOpen,
+      }));
   }
 
   const baseTransformParams =
-    restEndpointType === "salesOrder" && locationId
+    !isTransferOrder && locationId
       ? { init: `inventorylocation:${locationId}` }
       : {};
 
@@ -782,6 +953,7 @@ export const executeNetSuiteOrderFulfillment = async (
             fulfillmentId: createdFulfillmentId,
             shipStatus: normalizedShipStatus,
             trackingNumbers: trackingList,
+            items: fulfilledItemsSummary,
             shipDate: shipDate ? new Date(shipDate) : new Date(),
             memo: memo || "",
           },
@@ -797,6 +969,7 @@ export const executeNetSuiteOrderFulfillment = async (
     fulfillmentId: createdFulfillmentId,
     shipStatus: normalizedShipStatus,
     trackingNumbers: trackingList,
+    fulfilledItems: fulfilledItemsSummary,
     fulfillment: fulfillmentResponse || null,
   };
 };

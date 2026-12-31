@@ -3371,8 +3371,9 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
                 ...(item.netSuiteItemId
                   ? { netSuiteItemId: String(item.netSuiteItemId) }
                   : {}),
-                corporateSku: item.corporateSku || item.sku,
-                sku: item.sku,
+                corporateSku: item.corporateSku || "",
+                transferSku: item.transferSku || "",
+                sku: item.sku || "",
                 quantity: Number(item.quantity) || 1,
                 itemReceive: true,
               }));
