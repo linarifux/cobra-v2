@@ -51,6 +51,33 @@ export default function InvoicePanel({
     : (shipping?.shippingCost ?? currentOrder?.shippingDetails?.shippingCost ?? 0);
   const shippingCost = Number(rawShippingInput) || 0;
 
+  // Original shipping cost from ShipStation (before any markup/increment)
+  const rawOriginalShipping = isAwaitingShipStationRate
+    ? 0
+    : (shipping?.originalShippingCost ??
+        currentOrder?.shippingDetails?.originalShippingCost ??
+        currentOrder?.shippingDetails?.shipStationShippingCost ??
+        currentOrder?.shippingDetails?.carrierShippingCost ??
+        currentOrder?.shippingDetails?.baseShippingCost ??
+        currentOrder?.shipstationDetails?.shippingCost ??
+        currentOrder?.shipstationDetails?.shipmentCost ??
+        null);
+
+  const hasOriginalShipping =
+    rawOriginalShipping !== null &&
+    rawOriginalShipping !== undefined &&
+    rawOriginalShipping !== '' &&
+    Number.isFinite(Number(rawOriginalShipping));
+
+  const originalShippingCost = hasOriginalShipping
+    ? Number(rawOriginalShipping)
+    : 0;
+
+  const shippingIncrement =
+    !isAwaitingShipStationRate && hasOriginalShipping && originalShippingCost > 0
+      ? Number((shippingCost - originalShippingCost).toFixed(2))
+      : 0;
+
   // Only include & show tax if explicitly stored on the order
   const tax = Number(currentOrder?.tax || 0) || 0;
 
@@ -128,14 +155,35 @@ export default function InvoicePanel({
           </div>
         )}
 
+        {/* Original ShipStation Shipping Cost (Read-Only Reference) */}
+        <div className="flex justify-between items-center pt-1 border-t border-white/5 text-slate-400">
+          <span className="text-xs">Original Shipping (SS)</span>
+          <span className="font-mono text-xs text-slate-300">
+            {isAwaitingShipStationRate || !hasOriginalShipping
+              ? '$0.00'
+              : `$${originalShippingCost.toFixed(2)}`}
+          </span>
+        </div>
+
         <div className="flex justify-between items-center">
           <div className="flex flex-col">
             <span>Shipping Cost</span>
-            {isAwaitingShipStationRate && (
+            {isAwaitingShipStationRate ? (
               <span className="text-[9px] font-bold uppercase tracking-widest text-slate-500">
                 Pending ShipStation Label
               </span>
-            )}
+            ) : shippingIncrement !== 0 ? (
+              <span
+                className={`text-[9px] font-bold uppercase tracking-widest px-1.5 py-0.5 rounded mt-1 w-max ${
+                  shippingIncrement > 0
+                    ? 'bg-emerald-500/20 text-emerald-400'
+                    : 'bg-rose-500/20 text-rose-400'
+                }`}
+              >
+                {shippingIncrement > 0 ? '+' : '-'}$
+                {Math.abs(shippingIncrement).toFixed(2)} inc.
+              </span>
+            ) : null}
           </div>
 
           {isAwaitingShipStationRate ? (

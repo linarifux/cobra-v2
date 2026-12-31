@@ -31,6 +31,65 @@ import {
   clearReceivingCharges,
 } from '../store/slices/receivingChargeSlice';
 
+// Only include orders that are Shipped and up
+const BILLABLE_ORDER_STATUSES = new Set(['Shipped', 'Delivered', 'Billed']);
+
+const getOrderShipmentDate = (order) =>
+  order?.shippedAt ||
+  order?.deliveredAt ||
+  order?.shipmentCreatedAt ||
+  order?.createdAt ||
+  null;
+
+const getOrderShippingBreakdown = (order) => {
+  const sd = order?.shippingDetails || {};
+  const ss = order?.shipstationDetails || {};
+  const billed = Number(sd.shippingCost) || 0;
+
+  const rawOriginal =
+    sd.originalShippingCost ??
+    sd.shipStationShippingCost ??
+    sd.carrierShippingCost ??
+    sd.baseShippingCost ??
+    ss.shippingCost ??
+    ss.shipmentCost;
+
+  const rawIncrement =
+    sd.shippingCostIncrement ??
+    sd.shippingIncrement ??
+    sd.shippingMarkup ??
+    sd.markupAmount;
+
+  let original = 0;
+  let increment = 0;
+
+  if (
+    rawOriginal !== undefined &&
+    rawOriginal !== null &&
+    rawOriginal !== ''
+  ) {
+    original = Number(rawOriginal) || 0;
+    increment =
+      rawIncrement !== undefined &&
+      rawIncrement !== null &&
+      rawIncrement !== ''
+        ? Number(rawIncrement) || 0
+        : Math.round((billed - original) * 100) / 100;
+  } else if (
+    rawIncrement !== undefined &&
+    rawIncrement !== null &&
+    rawIncrement !== ''
+  ) {
+    increment = Number(rawIncrement) || 0;
+    original = Math.max(0, Math.round((billed - increment) * 100) / 100);
+  } else {
+    original = billed;
+    increment = 0;
+  }
+
+  return { original, increment, billed };
+};
+
 export default function Billing() {
   const dispatch = useDispatch();
 
@@ -118,16 +177,22 @@ export default function Billing() {
     return `${((Number(part) / Number(total)) * 100).toFixed(1)}%`;
   };
 
-  const formatDate = (dateStr) =>
-    new Date(dateStr).toLocaleDateString('en-US', {
+  const formatDate = (dateStr) => {
+    if (!dateStr) return 'N/A';
+    const d = new Date(dateStr);
+    if (Number.isNaN(d.getTime())) return 'N/A';
+    return d.toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
     });
+  };
 
   const isDateInRange = (dateStr, startDate, endDate) => {
     if (!dateStr) return false;
-    const d = new Date(dateStr).toISOString().split('T')[0];
+    const parsed = new Date(dateStr);
+    if (Number.isNaN(parsed.getTime())) return false;
+    const d = parsed.toISOString().split('T')[0];
 
     const start = startDate
       ? new Date(startDate).toISOString().split('T')[0]
@@ -169,32 +234,56 @@ export default function Billing() {
     return matching.find((c) => c.isActive !== false) || matching[0] || null;
   }, [receivingCharges, exportCustomer]);
 
+  // Includes ALL customers from Redux (including test / zero-activity accounts)
   const reportCustomersList = useMemo(() => {
     const map = new Map();
-    orders.forEach(
-      (o) =>
-        o.customer &&
-        map.set(o.customer._id || o.customer, o.customer.customerName || 'Unknown'),
-    );
-    receivingLogs.forEach(
-      (r) =>
-        r.customer &&
-        map.set(r.customer._id || r.customer, r.customer.customerName || 'Unknown'),
-    );
+
+    customers.forEach((c) => {
+      if (c?._id) {
+        map.set(String(c._id), c.customerName || 'Unknown');
+      }
+    });
+
+    orders.forEach((o) => {
+      const id = o.customer?._id || o.customer;
+      if (id && !map.has(String(id))) {
+        map.set(String(id), o.customer?.customerName || 'Unknown');
+      }
+    });
+
+    receivingLogs.forEach((r) => {
+      const id = r.customer?._id || r.customer;
+      if (id && !map.has(String(id))) {
+        map.set(String(id), r.customer?.customerName || 'Unknown');
+      }
+    });
+
     return Array.from(map.entries())
       .map(([id, name]) => ({ id, name }))
       .sort((a, b) => a.name.localeCompare(b.name));
-  }, [orders, receivingLogs]);
+  }, [customers, orders, receivingLogs]);
 
   // --- REAL-TIME BILLING AGGREGATION ---
   const billingSummary = useMemo(() => {
     if (!exportCustomer || !exportStartDate || !exportEndDate) return null;
 
-    const filteredOrders = orders.filter(
-      (o) =>
-        String(o.customer?._id || o.customer) === String(exportCustomer) &&
-        isDateInRange(o.createdAt, exportStartDate, exportEndDate),
-    );
+    const filteredOrders = orders
+      .filter(
+        (o) =>
+          String(o.customer?._id || o.customer) === String(exportCustomer) &&
+          BILLABLE_ORDER_STATUSES.has(o.status) &&
+          isDateInRange(
+            getOrderShipmentDate(o),
+            exportStartDate,
+            exportEndDate,
+          ),
+      )
+      .sort(
+        (a, b) =>
+          new Date(getOrderShipmentDate(b) || 0).getTime() -
+          new Date(getOrderShipmentDate(a) || 0).getTime(),
+      );
+
     const filteredReceiving = receivingLogs.filter(
       (r) =>
         String(r.customer?._id || r.customer) === String(exportCustomer) &&
@@ -208,8 +297,12 @@ export default function Billing() {
     let orderProcessingCartons = 0;
     let orderProcessingPackages = 0;
     let orderProcessingPallets = 0;
+    let orderProcessingSuppliedPallets = 0;
     let orderProcessingRush = 0;
     let orderProcessingIntl = 0;
+
+    let orderOriginalShippingCosts = 0;
+    let orderShippingIncrements = 0;
     let orderShippingCosts = 0;
 
     // Exact Operational Quantities for Every Recap Row
@@ -226,6 +319,7 @@ export default function Billing() {
     let intlShipmentsCount = 0;
     let rushShipmentsCount = 0;
     let shipmentsWithCostCount = 0;
+    let shipmentsWithIncrementCount = 0;
 
     filteredOrders.forEach((o) => {
       const fees = o.processingFees || {};
@@ -238,11 +332,20 @@ export default function Billing() {
       orderProcessingCartons += Number(fees.cartonSurcharge) || 0;
       orderProcessingPackages += Number(fees.packageSurcharge) || 0;
       orderProcessingPallets += Number(fees.palletFee) || 0;
+      orderProcessingSuppliedPallets +=
+        Number(fees.suppliedPalletFeeRate ?? fees.palletFees) || 0;
 
       orderProcessingRush += Number(fees.rushFee) || 0;
       orderProcessingIntl += Number(fees.internationalFee) || 0;
 
-      const shippingCost = Number(o.shippingDetails?.shippingCost) || 0;
+      const {
+        original: origShip,
+        increment: shipInc,
+        billed: shippingCost,
+      } = getOrderShippingBreakdown(o);
+
+      orderOriginalShippingCosts += origShip;
+      orderShippingIncrements += shipInc;
       orderShippingCosts += shippingCost;
 
       // Line Items & Pieces
@@ -271,6 +374,7 @@ export default function Billing() {
       if (o.isRushOrder) rushShipmentsCount++;
       if (o.isInternational) intlShipmentsCount++;
       if (shippingCost > 0) shipmentsWithCostCount++;
+      if (shipInc > 0) shipmentsWithIncrementCount++;
     });
 
     const grandProcessingTotal =
@@ -281,6 +385,7 @@ export default function Billing() {
       orderProcessingCartons +
       orderProcessingPackages +
       orderProcessingPallets +
+      orderProcessingSuppliedPallets +
       orderProcessingRush +
       orderProcessingIntl;
 
@@ -313,9 +418,17 @@ export default function Billing() {
       totalProcessedOrdersCount > 0
         ? grandProcessingTotal / totalProcessedOrdersCount
         : 0;
+    const avgOriginalShippingCost =
+      shipmentsWithCostCount > 0
+        ? orderOriginalShippingCosts / shipmentsWithCostCount
+        : 0;
     const avgShippingCost =
       shipmentsWithCostCount > 0
         ? orderShippingCosts / shipmentsWithCostCount
+        : 0;
+    const shippingIncrementPct =
+      orderOriginalShippingCosts > 0
+        ? (orderShippingIncrements / orderOriginalShippingCosts) * 100
         : 0;
     const avgReceivingPerLog =
       totalReceivingOrdersCount > 0
@@ -333,8 +446,11 @@ export default function Billing() {
       orderProcessingCartons,
       orderProcessingPackages,
       orderProcessingPallets,
+      orderProcessingSuppliedPallets,
       orderProcessingRush,
       orderProcessingIntl,
+      orderOriginalShippingCosts,
+      orderShippingIncrements,
       orderShippingCosts,
       grandProcessingTotal,
       totalProcessedOrdersCount,
@@ -349,6 +465,7 @@ export default function Billing() {
       intlShipmentsCount,
       rushShipmentsCount,
       shipmentsWithCostCount,
+      shipmentsWithIncrementCount,
       totalReceivingOrdersCount,
       receivingTotal,
       receivingPalletsReceived,
@@ -359,7 +476,9 @@ export default function Billing() {
       grandTotal,
       avgOrderTotal,
       avgProcessingPerOrder,
+      avgOriginalShippingCost,
       avgShippingCost,
+      shippingIncrementPct,
       avgReceivingPerLog,
     };
   }, [orders, receivingLogs, exportCustomer, exportStartDate, exportEndDate]);
@@ -396,7 +515,7 @@ export default function Billing() {
 
     return [
       {
-        section: 'Outbound Processing',
+        section: 'Outbound Processing (Shipped & Up)',
         isSectionHeader: true,
       },
       {
@@ -477,6 +596,18 @@ export default function Billing() {
           gt > 0 ? (billingSummary.orderProcessingPallets / gt) * 100 : 0,
       },
       {
+        activity: 'Supplied Pallet Fees:',
+        quantity: billingSummary.totalPalletsUsed.toLocaleString(),
+        quantitySub: 'pallets',
+        rate: formatRate(pc?.suppliedPalletFeeRate),
+        amountNum: billingSummary.orderProcessingSuppliedPallets,
+        amount: formatCurrency(billingSummary.orderProcessingSuppliedPallets),
+        sharePct:
+          gt > 0
+            ? (billingSummary.orderProcessingSuppliedPallets / gt) * 100
+            : 0,
+      },
+      {
         activity: 'International Shipments:',
         quantity: billingSummary.intlShipmentsCount.toLocaleString(),
         quantitySub: 'shipments',
@@ -512,7 +643,34 @@ export default function Billing() {
         isSectionHeader: true,
       },
       {
-        activity: 'Shipping Costs:',
+        activity: 'Original Shipping (ShipStation):',
+        quantity: billingSummary.shipmentsWithCostCount.toLocaleString(),
+        quantitySub: `of ${billingSummary.totalProcessedOrdersCount} shipped`,
+        rate:
+          billingSummary.shipmentsWithCostCount > 0
+            ? `${formatCurrency(billingSummary.avgOriginalShippingCost)} avg`
+            : '-',
+        amountNum: billingSummary.orderOriginalShippingCosts,
+        amount: formatCurrency(billingSummary.orderOriginalShippingCosts),
+        sharePct:
+          gt > 0 ? (billingSummary.orderOriginalShippingCosts / gt) * 100 : 0,
+      },
+      {
+        activity: 'Shipping Cost Increment:',
+        quantity: billingSummary.shipmentsWithIncrementCount.toLocaleString(),
+        quantitySub: 'marked up',
+        rate:
+          billingSummary.orderOriginalShippingCosts > 0 &&
+          billingSummary.orderShippingIncrements > 0
+            ? `+${billingSummary.shippingIncrementPct.toFixed(1)}%`
+            : '-',
+        amountNum: billingSummary.orderShippingIncrements,
+        amount: formatCurrency(billingSummary.orderShippingIncrements),
+        sharePct:
+          gt > 0 ? (billingSummary.orderShippingIncrements / gt) * 100 : 0,
+      },
+      {
+        activity: 'Total Shipping Costs:',
         quantity: billingSummary.shipmentsWithCostCount.toLocaleString(),
         quantitySub: `of ${billingSummary.totalProcessedOrdersCount} orders`,
         rate:
@@ -522,6 +680,7 @@ export default function Billing() {
         amountNum: billingSummary.orderShippingCosts,
         amount: formatCurrency(billingSummary.orderShippingCosts),
         sharePct: gt > 0 ? (billingSummary.orderShippingCosts / gt) * 100 : 0,
+        isSubtotal: true,
       },
       {
         section: 'Inbound Receiving',
@@ -611,7 +770,7 @@ export default function Billing() {
       return toast.error('Start date cannot be after end date.');
     if (!billingSummary || !billingSummary.hasData)
       return toast.warning(
-        'No operational data found for this customer in the selected date range.',
+        'No shipped orders or receiving logs found for this customer in the selected date range.',
       );
 
     setIsExporting(true);
@@ -744,8 +903,8 @@ export default function Billing() {
           Financial Invoicing
         </h1>
         <p className="text-sm font-bold text-slate-500">
-          Generate structured PDF bills by aggregating operational processing
-          and receiving actions.
+          Generate structured PDF bills by aggregating shipped outbound orders
+          (Shipped, Delivered, Billed) and inbound receiving logs.
         </p>
       </div>
 
@@ -760,8 +919,8 @@ export default function Billing() {
               Master Invoice Generator
             </h4>
             <p className="text-xs font-medium text-slate-400 mt-1">
-              Cross-references all outbound fulfillment and inbound receiving
-              logs to compute the final bill.
+              Cross-references shipped outbound fulfillment and inbound
+              receiving logs by shipment date to compute the final bill.
             </p>
           </div>
         </div>
@@ -819,9 +978,9 @@ export default function Billing() {
               className="text-brand-gold shrink-0 mt-0.5"
             />
             <p className="text-xs font-medium leading-relaxed max-w-md">
-              Generating an invoice will compile real-time operational data from
-              the database. Ensure all receiving and processing logs for the
-              selected timeframe are finalized.
+              Only orders in <strong>Shipped</strong>, <strong>Delivered</strong>,
+              or <strong>Billed</strong> status are included, filtered by
+              shipment date.
             </p>
           </div>
 
@@ -901,7 +1060,7 @@ export default function Billing() {
                       {formatCurrency(billingSummary.grandTotal)}
                     </p>
                     <p className="text-[11px] font-medium text-slate-400 mt-1">
-                      {billingSummary.totalProcessedOrdersCount} orders ·{' '}
+                      {billingSummary.totalProcessedOrdersCount} shipped orders ·{' '}
                       {billingSummary.totalReceivingOrdersCount} receipts
                     </p>
                   </div>
@@ -933,11 +1092,8 @@ export default function Billing() {
                       {formatCurrency(billingSummary.orderShippingCosts)}
                     </p>
                     <p className="text-[11px] font-semibold text-slate-500 mt-1">
-                      {formatPercent(
-                        billingSummary.orderShippingCosts,
-                        billingSummary.grandTotal,
-                      )}{' '}
-                      of total · {billingSummary.shipmentsWithCostCount} billed
+                      Orig {formatCurrency(billingSummary.orderOriginalShippingCosts)}{' '}
+                      + Inc {formatCurrency(billingSummary.orderShippingIncrements)}
                     </p>
                   </div>
 
@@ -1102,7 +1258,7 @@ export default function Billing() {
                 {/* Grand Total Footer */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2">
                   <p className="text-xs font-semibold text-slate-500">
-                    Average combined cost per outbound order:{' '}
+                    Average combined cost per shipped order:{' '}
                     <span className="font-black text-slate-800 tabular-nums">
                       {formatCurrency(billingSummary.avgOrderTotal)}
                     </span>
@@ -1124,7 +1280,7 @@ export default function Billing() {
                 <div>
                   <h4 className="text-sm font-black text-slate-900 mb-4 flex items-center gap-2">
                     <Package size={16} className="text-blue-500" />
-                    Order Processing Breakdown
+                    Order Processing Breakdown (Shipped &amp; Up)
                     <span className="text-xs font-bold text-slate-500 ml-2">
                       ({billingSummary.filteredOrders.length} Orders)
                     </span>
@@ -1138,7 +1294,7 @@ export default function Billing() {
                               Order #
                             </th>
                             <th className="py-3 px-4 text-[10px] font-black uppercase tracking-widest text-slate-500">
-                              Date
+                              Ship Date
                             </th>
                             <th className="py-3 px-4 text-[10px] font-black uppercase tracking-widest text-slate-500 text-right">
                               Base
@@ -1162,13 +1318,22 @@ export default function Billing() {
                               PPF
                             </th>
                             <th className="py-3 px-4 text-[10px] font-black uppercase tracking-widest text-slate-500 text-right">
+                              Supp. Pallet
+                            </th>
+                            <th className="py-3 px-4 text-[10px] font-black uppercase tracking-widest text-slate-500 text-right">
                               Rush
                             </th>
                             <th className="py-3 px-4 text-[10px] font-black uppercase tracking-widest text-slate-500 text-right">
                               Intl
                             </th>
+                            <th className="py-3 px-4 text-[10px] font-black uppercase tracking-widest text-blue-600 text-right">
+                              Orig. Ship (SS)
+                            </th>
+                            <th className="py-3 px-4 text-[10px] font-black uppercase tracking-widest text-emerald-600 text-right">
+                              Ship Inc.
+                            </th>
                             <th className="py-3 px-4 text-[10px] font-black uppercase tracking-widest text-slate-500 text-right">
-                              Shipping
+                              Total Ship
                             </th>
                             <th className="py-3 px-4 text-[10px] font-black uppercase tracking-widest text-slate-800 text-right bg-slate-100">
                               Row Total
@@ -1185,10 +1350,18 @@ export default function Billing() {
                             const cartons = Number(fees.cartonSurcharge) || 0;
                             const packages = Number(fees.packageSurcharge) || 0;
                             const pallets = Number(fees.palletFee) || 0;
+                            const suppliedPallets =
+                              Number(
+                                fees.suppliedPalletFeeRate ?? fees.palletFees,
+                              ) || 0;
                             const rush = Number(fees.rushFee) || 0;
                             const intl = Number(fees.internationalFee) || 0;
-                            const shipping =
-                              Number(o.shippingDetails?.shippingCost) || 0;
+
+                            const {
+                              original: origShip,
+                              increment: shipInc,
+                              billed: shipping,
+                            } = getOrderShippingBreakdown(o);
 
                             const total =
                               base +
@@ -1198,6 +1371,7 @@ export default function Billing() {
                               cartons +
                               packages +
                               pallets +
+                              suppliedPallets +
                               rush +
                               intl +
                               shipping;
@@ -1210,8 +1384,8 @@ export default function Billing() {
                                 <td className="py-3 px-4 font-mono text-blue-600">
                                   {o.orderNumber}
                                 </td>
-                                <td className="py-3 px-4 text-slate-500">
-                                  {formatDate(o.createdAt)}
+                                <td className="py-3 px-4 text-slate-600">
+                                  {formatDate(getOrderShipmentDate(o))}
                                 </td>
                                 <td className="py-3 px-4 text-right">
                                   {formatCurrency(base)}
@@ -1235,10 +1409,19 @@ export default function Billing() {
                                   {formatCurrency(pallets)}
                                 </td>
                                 <td className="py-3 px-4 text-right">
+                                  {formatCurrency(suppliedPallets)}
+                                </td>
+                                <td className="py-3 px-4 text-right">
                                   {formatCurrency(rush)}
                                 </td>
                                 <td className="py-3 px-4 text-right">
                                   {formatCurrency(intl)}
+                                </td>
+                                <td className="py-3 px-4 text-right text-blue-700">
+                                  {formatCurrency(origShip)}
+                                </td>
+                                <td className="py-3 px-4 text-right text-emerald-700">
+                                  {formatCurrency(shipInc)}
                                 </td>
                                 <td className="py-3 px-4 text-right">
                                   {formatCurrency(shipping)}
@@ -1295,12 +1478,27 @@ export default function Billing() {
                             </td>
                             <td className="py-3 px-4 text-right">
                               {formatCurrency(
+                                billingSummary.orderProcessingSuppliedPallets,
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              {formatCurrency(
                                 billingSummary.orderProcessingRush,
                               )}
                             </td>
                             <td className="py-3 px-4 text-right">
                               {formatCurrency(
                                 billingSummary.orderProcessingIntl,
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-right text-blue-700">
+                              {formatCurrency(
+                                billingSummary.orderOriginalShippingCosts,
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-right text-emerald-700">
+                              {formatCurrency(
+                                billingSummary.orderShippingIncrements,
                               )}
                             </td>
                             <td className="py-3 px-4 text-right">
@@ -1320,7 +1518,7 @@ export default function Billing() {
                     </div>
                   ) : (
                     <p className="text-xs font-bold text-slate-400 italic pl-2">
-                      No orders processed in this timeframe.
+                      No shipped orders in this timeframe.
                     </p>
                   )}
                 </div>
@@ -1452,8 +1650,8 @@ export default function Billing() {
             <Calculator size={48} className="text-slate-300 mb-4" />
             <h3 className="text-lg font-black text-slate-800">No Data Found</h3>
             <p className="text-sm font-bold text-slate-500 mt-2 max-w-sm mx-auto">
-              There are no logged orders or receiving receipts for this customer
-              in the selected date range.
+              There are no shipped orders or receiving receipts for this
+              customer in the selected date range.
             </p>
           </div>
         )

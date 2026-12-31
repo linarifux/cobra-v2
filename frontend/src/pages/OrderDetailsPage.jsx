@@ -1477,6 +1477,7 @@ export default function OrderDetailsPage() {
         : 0;
     const defaultDims = deriveDefaultPackageDimensions(items);
 
+    
     let currentPkgs = [];
 
     if (Array.isArray(explicitPackages) && explicitPackages.length > 0) {
