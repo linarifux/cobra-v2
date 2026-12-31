@@ -162,7 +162,9 @@ const orderSchema = new mongoose.Schema(
       accountName: { type: String, default: '' },
       shipStationId: { type: String, default: '' },
       trackingNumber: { type: String, default: '' },
-      shippingCost: { type: Number, default: 0 },
+      originalShippingCost: { type: Number, default: 0 }, // Raw carrier cost from ShipStation
+      shippingSurcharge: { type: Number, default: 0 },    // Calculated dollar markup from customer's shippingSurcharge %
+      shippingCost: { type: Number, default: 0 },         // Final shipping cost (originalShippingCost + shippingSurcharge)
       // Package configuration tracking
       cartoons: { type: Number, default: 0 },
       pallets: { type: Number, default: 0 },
@@ -228,7 +230,7 @@ orderSchema.pre('save', function () {
     );
   }
 
-  // 3. Keep Grand Total synced with Subtotal + Shipping + Processing
+  // 3. Keep Grand Total synced with Subtotal + Final Shipping + Processing
   this.totalAmount = round2(
     (this.subtotal || 0) +
       (this.shippingDetails?.shippingCost || 0) +

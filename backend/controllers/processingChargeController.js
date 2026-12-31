@@ -9,6 +9,7 @@ const NUMERIC_FEE_FIELDS = [
   'lineItemSurcharge',
   'packageSurcharge',
   'pieceSurcharge',
+  'shippingSurcharge',
   'cartonSurcharge',
   'palletProcessingFee',
   'suppliedPalletFeeRate',

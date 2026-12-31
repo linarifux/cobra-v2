@@ -60,6 +60,8 @@ let lastBatchSyncResult = null;
 let lastBatchSyncAt = 0;
 const BATCH_SYNC_COOLDOWN_MS = 20 * 1000;
 
+const round2 = (num) => Math.round((Number(num) || 0) * 100) / 100;
+
 const escapeRegex = (str) =>
   String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -88,6 +90,43 @@ const parseFreightMoney = (val) => {
   }
   const n = Number(val);
   return Number.isFinite(n) ? n : 0;
+};
+
+// Applies customer-specific percentage shippingSurcharge from ProcessingCharge
+const applyCustomerShippingSurcharge = async (rawShippingCost, customerId) => {
+  const originalShippingCost = round2(Math.max(0, Number(rawShippingCost) || 0));
+
+  if (originalShippingCost <= 0 || !customerId) {
+    return {
+      originalShippingCost,
+      shippingSurchargePercent: 0,
+      shippingSurcharge: 0,
+      shippingCost: originalShippingCost,
+    };
+  }
+
+  const config = await ProcessingCharge.findOne({
+    customer: customerId,
+    isActive: true,
+  })
+    .select("shippingSurcharge")
+    .lean();
+
+  const shippingSurchargePercent = Math.max(
+    0,
+    Number(config?.shippingSurcharge) || 0,
+  );
+  const shippingSurcharge = round2(
+    originalShippingCost * (shippingSurchargePercent / 100),
+  );
+  const shippingCost = round2(originalShippingCost + shippingSurcharge);
+
+  return {
+    originalShippingCost,
+    shippingSurchargePercent,
+    shippingSurcharge,
+    shippingCost,
+  };
 };
 
 const getRegisteredFreightProviderModel = () =>
@@ -802,6 +841,8 @@ const applyLabelVoidedToCobraOrder = async (order, liveShipment) => {
         status: "Pending",
         shippedAt: null,
         "shippingDetails.trackingNumber": "",
+        "shippingDetails.originalShippingCost": 0,
+        "shippingDetails.shippingSurcharge": 0,
         "shippingDetails.shippingCost": 0,
         "shipstationDetails.labelId": null,
         "shipstationDetails.orderStatus": "pending",
@@ -840,6 +881,8 @@ const applyLabelVoidedToCobraOrder = async (order, liveShipment) => {
   order.totalAmount = updatedOrder.totalAmount;
   if (order.shippingDetails) {
     order.shippingDetails.trackingNumber = "";
+    order.shippingDetails.originalShippingCost = 0;
+    order.shippingDetails.shippingSurcharge = 0;
     order.shippingDetails.shippingCost = 0;
   }
   if (order.shipstationDetails) {
@@ -932,24 +975,40 @@ export const syncOrderFromShipStation = async (
       return { synced: false, order, shipment: liveShipment };
     }
 
-    const { labelId, trackingNumbers, shippingCost, shipDate } =
+    const { labelId, trackingNumbers, shippingCost: rawSsCost, shipDate } =
       await extractLabelDetailsFromShipStation(order, liveShipment);
 
     const finalTracking =
       trackingNumbers.join(", ") ||
       order.shippingDetails?.trackingNumber ||
       "";
-    const finalShippingCost =
-      shippingCost > 0
-        ? shippingCost
-        : Number(order.shippingDetails?.shippingCost || 0);
+
+    const customerId = order.customer?._id || order.customer;
+    let originalShippingCost = Number(
+      order.shippingDetails?.originalShippingCost || 0,
+    );
+    let shippingSurcharge = Number(
+      order.shippingDetails?.shippingSurcharge || 0,
+    );
+    let finalShippingCost = Number(order.shippingDetails?.shippingCost || 0);
+
+    if (rawSsCost > 0) {
+      const calcShip = await applyCustomerShippingSurcharge(
+        rawSsCost,
+        customerId,
+      );
+      originalShippingCost = calcShip.originalShippingCost;
+      shippingSurcharge = calcShip.shippingSurcharge;
+      finalShippingCost = calcShip.shippingCost;
+    }
+
     const subtotalVal = Number(order.subtotal || 0);
     const processingFeeVal = Number(
       order.processingFees?.totalProcessingFee || 0,
     );
-    const newTotalAmount =
-      Math.round((subtotalVal + processingFeeVal + finalShippingCost) * 100) /
-      100;
+    const newTotalAmount = round2(
+      subtotalVal + processingFeeVal + finalShippingCost,
+    );
 
     const shippedTimestamp =
       order.shippedAt || (shipDate ? new Date(shipDate) : now);
@@ -970,6 +1029,8 @@ export const syncOrderFromShipStation = async (
           shipmentCreatedAt: createdTimestamp,
           shippedAt: shippedTimestamp,
           "shippingDetails.trackingNumber": finalTracking,
+          "shippingDetails.originalShippingCost": originalShippingCost,
+          "shippingDetails.shippingSurcharge": shippingSurcharge,
           "shippingDetails.shippingCost": finalShippingCost,
           "shipstationDetails.orderStatus": "label_purchased",
           ...(labelId ? { "shipstationDetails.labelId": labelId } : {}),
@@ -1012,6 +1073,8 @@ export const syncOrderFromShipStation = async (
     order.totalAmount = updatedOrder.totalAmount;
     if (order.shippingDetails) {
       order.shippingDetails.trackingNumber = finalTracking;
+      order.shippingDetails.originalShippingCost = originalShippingCost;
+      order.shippingDetails.shippingSurcharge = shippingSurcharge;
       order.shippingDetails.shippingCost = finalShippingCost;
     }
     if (order.shipstationDetails) {
@@ -3171,9 +3234,19 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     const labelShipmentCost = Number(labelResponse.shipment_cost?.amount ?? 0);
     const labelInsuranceCost = Number(labelResponse.insurance_cost?.amount ?? 0);
 
-    const resolvedShippingCost = hasLabelCost
-      ? Math.round((labelShipmentCost + labelInsuranceCost) * 100) / 100
-      : Number(quotedShippingCost ?? order.shippingDetails?.shippingCost ?? 0);
+    const rawShippingCost = hasLabelCost
+      ? round2(labelShipmentCost + labelInsuranceCost)
+      : round2(
+          Number(quotedShippingCost ?? order.shippingDetails?.shippingCost ?? 0),
+        );
+
+    const customerId = order.customer?._id || order.customer;
+    const {
+      originalShippingCost,
+      shippingSurchargePercent,
+      shippingSurcharge,
+      shippingCost: resolvedShippingCost,
+    } = await applyCustomerShippingSurcharge(rawShippingCost, customerId);
 
     const purchasedCarrierId = formatShipStationId(
       labelResponse.carrier_id || resolvedCarrier.shipStationId,
@@ -3195,6 +3268,8 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     order.shippingDetails.serviceCode = purchasedServiceCode;
     order.shippingDetails.shipStationId = purchasedCarrierId;
     order.shippingDetails.trackingNumber = allTrackingNumbers.join(", ");
+    order.shippingDetails.originalShippingCost = originalShippingCost;
+    order.shippingDetails.shippingSurcharge = shippingSurcharge;
     order.shippingDetails.shippingCost = resolvedShippingCost;
 
     if (cartoons !== undefined) order.shippingDetails.cartoons = cartoons;
@@ -3229,11 +3304,16 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     const processingFeeVal = Number(
       order.processingFees?.totalProcessingFee || 0,
     );
-    order.totalAmount =
-      Math.round((subtotalVal + processingFeeVal + resolvedShippingCost) * 100) /
-      100;
+    order.totalAmount = round2(
+      subtotalVal + processingFeeVal + resolvedShippingCost,
+    );
 
     await order.save();
+
+    const shippingCostNote =
+      shippingSurcharge > 0
+        ? `Base $${originalShippingCost.toFixed(2)} + ${shippingSurchargePercent}% surcharge ($${shippingSurcharge.toFixed(2)}) = $${resolvedShippingCost.toFixed(2)}`
+        : `$${resolvedShippingCost.toFixed(2)}`;
 
     let shipmentTracker = await Shipment.findOne({ order: order._id });
     if (!shipmentTracker) {
@@ -3248,7 +3328,7 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
         statusHistory: [
           {
             status: "Label Purchased",
-            notes: `Label generated via ${purchasedCarrierType} (${purchasedServiceCode}) — $${resolvedShippingCost.toFixed(2)}.`,
+            notes: `Label generated via ${purchasedCarrierType} (${purchasedServiceCode}) — ${shippingCostNote}.`,
           },
         ],
       });
@@ -3259,7 +3339,7 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
         labelResponse.label_id || labelResponse.labelId || "";
       shipmentTracker.statusHistory.push({
         status: "Label Purchased",
-        notes: `Label generated via ${purchasedCarrierType} (${purchasedServiceCode}) — $${resolvedShippingCost.toFixed(2)}.`,
+        notes: `Label generated via ${purchasedCarrierType} (${purchasedServiceCode}) — ${shippingCostNote}.`,
       });
     }
 
@@ -3371,7 +3451,7 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
     const quotedNum = Number(quotedShippingCost);
     const costDelta =
       Number.isFinite(quotedNum) && quotedNum > 0
-        ? Math.round((resolvedShippingCost - quotedNum) * 100) / 100
+        ? round2(originalShippingCost - quotedNum)
         : 0;
 
     res.status(200).json({
@@ -3380,6 +3460,9 @@ export const generateOrderLabel = catchAsync(async (req, res, next) => {
         order,
         labelData,
         labelUrl,
+        originalShippingCost,
+        shippingSurcharge,
+        shippingSurchargePercent,
         shippingCost: resolvedShippingCost,
         quotedShippingCost: Number.isFinite(quotedNum) ? quotedNum : null,
         costDelta,
@@ -3462,10 +3545,11 @@ export const voidOrderLabel = catchAsync(async (req, res, next) => {
 
     order.status = "Pending";
     order.shippingDetails.trackingNumber = "";
+    order.shippingDetails.originalShippingCost = 0;
+    order.shippingDetails.shippingSurcharge = 0;
     order.shippingDetails.shippingCost = 0;
     order.shippedAt = null;
-    order.totalAmount =
-      Math.round((subtotalVal + processingFeeVal) * 100) / 100;
+    order.totalAmount = round2(subtotalVal + processingFeeVal);
 
     order.shipstationDetails.labelId = null;
     order.shipstationDetails.orderStatus = "pending";
@@ -3852,7 +3936,15 @@ export const bookOrderFreightShipment = catchAsync(async (req, res, next) => {
           order.shippingDetails.trackingNumber = String(trackingRef).trim();
         }
         if (billedCost > 0) {
-          order.shippingDetails.shippingCost = Math.round(billedCost * 100) / 100;
+          const customerId = order.customer?._id || order.customer;
+          const calcShip = await applyCustomerShippingSurcharge(
+            billedCost,
+            customerId,
+          );
+          order.shippingDetails.originalShippingCost =
+            calcShip.originalShippingCost;
+          order.shippingDetails.shippingSurcharge = calcShip.shippingSurcharge;
+          order.shippingDetails.shippingCost = calcShip.shippingCost;
         }
         order.shippingDetails.shipStationId = resolvedAccountId;
         if (bookedShipment?.carrier_code) {
@@ -3997,6 +4089,8 @@ export const cancelOrderFreightShipment = catchAsync(async (req, res, next) => {
       linkedOrder.status = "Pending";
       linkedOrder.shippedAt = null;
       linkedOrder.shippingDetails.trackingNumber = "";
+      linkedOrder.shippingDetails.originalShippingCost = 0;
+      linkedOrder.shippingDetails.shippingSurcharge = 0;
       linkedOrder.shippingDetails.shippingCost = 0;
       linkedOrder.shipstationDetails.labelId = null;
       linkedOrder.shipstationDetails.orderStatus = "cancelled";
@@ -4461,7 +4555,6 @@ const recalculateSplitProcessingFees = async ({
     if (dbConfig) config = dbConfig;
   }
 
-  const round2 = (n) => Math.round(n * 100) / 100;
   const weightLbs = (Number(totalWeightOunces) || 0) / 16;
   const lineItemsCount = Array.isArray(items) ? items.length : 0;
   const totalPieces = Array.isArray(items)
@@ -4491,6 +4584,9 @@ const recalculateSplitProcessingFees = async ({
   const palletFee = round2(
     (Number(pallets) || 0) * (Number(config.palletProcessingFee) || 0),
   );
+  const suppliedPalletFeeRate = round2(
+    (Number(pallets) || 0) * (Number(config.suppliedPalletFeeRate) || 0),
+  );
   const rushFee = round2(isRushOrder ? Number(config.rushSurcharge) || 0 : 0);
   const internationalFee = round2(
     isInternational ? Number(config.internationalSurcharge) || 0 : 0,
@@ -4504,6 +4600,7 @@ const recalculateSplitProcessingFees = async ({
       pieceSurcharge +
       cartonSurcharge +
       palletFee +
+      suppliedPalletFeeRate +
       rushFee +
       internationalFee,
   );
@@ -4516,6 +4613,7 @@ const recalculateSplitProcessingFees = async ({
     pieceSurcharge,
     cartonSurcharge,
     palletFee,
+    suppliedPalletFeeRate,
     rushFee,
     internationalFee,
     totalProcessingFee,
@@ -5076,6 +5174,8 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
   parentOrder.subtotal = parentSubtotal;
   parentOrder.processingFees = parentProcessingFees;
   parentOrder.totalAmount = parentTotalAmount;
+  parentOrder.shippingDetails.originalShippingCost = 0;
+  parentOrder.shippingDetails.shippingSurcharge = 0;
   parentOrder.shippingDetails.shippingCost = 0;
   parentOrder.shippingDetails.totalBoxes = parentPkgMetrics.packages.length;
   parentOrder.shippingDetails.totalWeightOunces = parentPkgMetrics.totalWeightOunces;
@@ -5194,6 +5294,8 @@ export const splitOrderShipment = catchAsync(async (req, res, next) => {
         serviceCode: parentOrder.shippingDetails?.serviceCode || "",
         shipStationId: parentOrder.shippingDetails?.shipStationId || "",
         trackingNumber: "",
+        originalShippingCost: 0,
+        shippingSurcharge: 0,
         shippingCost: 0,
         cartoons: 0,
         pallets: 0,

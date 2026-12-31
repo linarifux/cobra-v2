@@ -19,6 +19,8 @@ import {
 
 const BACKORDER_SKUS = new Set(['TD-1200']);
 
+const round2 = (num) => Math.round((Number(num) || 0) * 100) / 100;
+
 const hasBackorderSku = (items = []) =>
   Array.isArray(items) &&
   items.some((item) =>
@@ -108,6 +110,38 @@ const syncLifecycleTimestamps = (payload, existingOrder = null) => {
   } else if (nextStatus === 'Cancelled') {
     ensureTimestamp('cancelledAt');
   }
+};
+
+// Helper to calculate shipping surcharge & final shipping cost from an original shipping cost
+const calculateShippingWithSurcharge = async (
+  originalShippingCost,
+  customerId,
+) => {
+  const baseCost = round2(Math.max(0, Number(originalShippingCost) || 0));
+  if (baseCost <= 0 || !customerId) {
+    return {
+      originalShippingCost: baseCost,
+      shippingSurcharge: 0,
+      shippingCost: baseCost,
+    };
+  }
+
+  const config = await ProcessingCharge.findOne({
+    customer: customerId,
+    isActive: true,
+  })
+    .select('shippingSurcharge')
+    .lean();
+
+  const surchargePercent = Math.max(0, Number(config?.shippingSurcharge) || 0);
+  const shippingSurcharge = round2(baseCost * (surchargePercent / 100));
+  const shippingCost = round2(baseCost + shippingSurcharge);
+
+  return {
+    originalShippingCost: baseCost,
+    shippingSurcharge,
+    shippingCost,
+  };
 };
 
 // Helper to calculate the Subtotal of line items
@@ -235,8 +269,6 @@ const calculateProcessingFees = async (orderData) => {
   fees.rushFee = orderData.isRushOrder ? cfgRush : 0;
   fees.internationalFee = orderData.isInternational ? cfgIntl : 0;
 
-  const round2 = (num) => Math.round(num * 100) / 100;
-
   fees.baseFee = round2(fees.baseFee);
   fees.weightSurcharge = round2(fees.weightSurcharge);
   fees.lineItemSurcharge = round2(fees.lineItemSurcharge);
@@ -338,6 +370,22 @@ export const createOrder = catchAsync(async (req, res, next) => {
   const resolvedOrderSource = req.body.orderSource || 'COBRA';
   const isCobraOrder = resolvedOrderSource === 'COBRA';
   const isWooCommerceOrder = resolvedOrderSource === 'WOOCOMMERCE';
+
+  // --- APPLY SHIPPING SURCHARGE IF ORIGINAL SHIPPING COST IS PROVIDED ON CREATE ---
+  if (
+    req.body.shippingDetails &&
+    Number(req.body.shippingDetails.originalShippingCost) > 0 &&
+    req.body.shippingDetails.shippingSurcharge === undefined
+  ) {
+    const calcShip = await calculateShippingWithSurcharge(
+      req.body.shippingDetails.originalShippingCost,
+      customer._id,
+    );
+    req.body.shippingDetails.originalShippingCost =
+      calcShip.originalShippingCost;
+    req.body.shippingDetails.shippingSurcharge = calcShip.shippingSurcharge;
+    req.body.shippingDetails.shippingCost = calcShip.shippingCost;
+  }
 
   // --- AUTOMATED INTERNATIONAL DETECTION ---
   const orderCountry = req.body.shippingAddress?.country;
@@ -726,6 +774,35 @@ export const updateOrder = catchAsync(async (req, res, next) => {
   ) {
     if (req.body.shippingDetails.serviceCode.toLowerCase() !== 'ups_ground') {
       req.body.status = 'Pending';
+    }
+  }
+
+  // Recalculate shipping surcharge ONLY if originalShippingCost explicitly changed
+  if (
+    req.body.shippingDetails &&
+    Object.prototype.hasOwnProperty.call(
+      req.body.shippingDetails,
+      'originalShippingCost',
+    )
+  ) {
+    const incomingOrig = Number(req.body.shippingDetails.originalShippingCost);
+    const existingOrig = Number(order.shippingDetails?.originalShippingCost || 0);
+
+    if (Number.isFinite(incomingOrig) && incomingOrig !== existingOrig) {
+      const targetCustomerId =
+        req.body.customer?._id ||
+        req.body.customer ||
+        order.customer?._id ||
+        order.customer;
+
+      const calcShip = await calculateShippingWithSurcharge(
+        incomingOrig,
+        targetCustomerId,
+      );
+      req.body.shippingDetails.originalShippingCost =
+        calcShip.originalShippingCost;
+      req.body.shippingDetails.shippingSurcharge = calcShip.shippingSurcharge;
+      req.body.shippingDetails.shippingCost = calcShip.shippingCost;
     }
   }
 

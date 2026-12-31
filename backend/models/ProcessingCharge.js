@@ -47,6 +47,10 @@ const processingChargeSchema = new mongoose.Schema(
       default: 0.03,
       min: 0,
     },
+    shippingSurcharge: {
+      type: Number,
+      default: 0
+    },
     cartonSurcharge: {
       type: Number,
       required: [true, 'Carton surcharge is required'],

@@ -29,6 +29,15 @@ const CHARGE_MAP = [
   { id: 'suppliedPalletFeeRate', name: 'Supplied Pallet Fee Rate', ruleFn: (v) => `$${v} per supplied physical wooden pallet.` },
   { id: 'rushSurcharge', name: 'Rush Surcharge', ruleFn: (v) => `Applied if 'Rush' status toggle is active ($${v}).` },
   { id: 'internationalSurcharge', name: 'International Surcharge', ruleFn: (v) => `Applied if 'Intl' status toggle is active ($${v}).` },
+  {
+    id: 'shippingSurcharge',
+    name: 'Shipping Surcharge (%)',
+    ruleFn: (v) => {
+      const pct = Number(v || 0);
+      const sampleFinal = (100 + (100 * pct) / 100).toFixed(2);
+      return `Percentage markup added to the original ShipStation shipping cost (+${pct}%). Example: $100.00 shipping becomes $${sampleFinal}.`;
+    },
+  },
 ];
 
 const RECEIVING_CHARGE_MAP = [
@@ -66,6 +75,29 @@ export default function ProcessingTab({ customerData }) {
     (state) => state.receivingCharges,
   );
 
+  // Match the exact config belonging to the current customer (prevents overwriting a stale customer record)
+  const activeProcessingConfig = useMemo(() => {
+    if (!targetCustomerId || !Array.isArray(globalCharges)) return null;
+    return (
+      globalCharges.find(
+        (c) =>
+          !c.customer ||
+          String(c.customer?._id || c.customer) === String(targetCustomerId),
+      ) || null
+    );
+  }, [globalCharges, targetCustomerId]);
+
+  const activeReceivingConfig = useMemo(() => {
+    if (!targetCustomerId || !Array.isArray(globalReceiving)) return null;
+    return (
+      globalReceiving.find(
+        (c) =>
+          !c.customer ||
+          String(c.customer?._id || c.customer) === String(targetCustomerId),
+      ) || null
+    );
+  }, [globalReceiving, targetCustomerId]);
+
   // Initialize with mapped arrays to ensure fields always render even if API is empty
   const [processingCharges, setProcessingCharges] = useState(() =>
     CHARGE_MAP.map((c) => ({ ...c, value: '' })),
@@ -88,93 +120,120 @@ export default function ProcessingTab({ customerData }) {
   }, [targetCustomerId, dispatch]);
 
   useEffect(() => {
-    const activeConfig = globalCharges.length > 0 ? globalCharges[0] : null;
     const mappedUIArray = CHARGE_MAP.map((field) => ({
       id: field.id,
       name: field.name,
       ruleFn: field.ruleFn,
       value:
-        activeConfig &&
-        activeConfig[field.id] !== undefined &&
-        activeConfig[field.id] !== null
-          ? Number(activeConfig[field.id]).toFixed(2)
+        activeProcessingConfig &&
+        activeProcessingConfig[field.id] !== undefined &&
+        activeProcessingConfig[field.id] !== null
+          ? field.id === 'shippingSurcharge'
+            ? Number(activeProcessingConfig[field.id]).toString()
+            : Number(activeProcessingConfig[field.id]).toFixed(2)
           : '',
     }));
     setProcessingCharges(mappedUIArray);
-  }, [globalCharges]);
+  }, [activeProcessingConfig]);
 
   useEffect(() => {
-    const activeConfig = globalReceiving.length > 0 ? globalReceiving[0] : null;
     const mappedUIArray = RECEIVING_CHARGE_MAP.map((field) => ({
       id: field.id,
       name: field.name,
       ruleFn: field.ruleFn,
       value:
-        activeConfig &&
-        activeConfig[field.id] !== undefined &&
-        activeConfig[field.id] !== null
+        activeReceivingConfig &&
+        activeReceivingConfig[field.id] !== undefined &&
+        activeReceivingConfig[field.id] !== null
           ? field.id === 'baseWeightAllowance' || field.id === 'weightOfPallet'
-            ? Number(activeConfig[field.id]).toString()
-            : Number(activeConfig[field.id]).toFixed(2)
+            ? Number(activeReceivingConfig[field.id]).toString()
+            : Number(activeReceivingConfig[field.id]).toFixed(2)
           : '',
     }));
     setReceivingCharges(mappedUIArray);
-  }, [globalReceiving]);
+  }, [activeReceivingConfig]);
 
   const handleReceivingValueChange = (id, newValue) => {
-    setReceivingCharges(
-      receivingCharges.map((c) =>
-        c.id === id ? { ...c, value: newValue } : c,
-      ),
+    setReceivingCharges((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, value: newValue } : c)),
     );
   };
 
   const handleSaveConfiguration = async () => {
-    if (!hasWriteAccess)
+    if (!hasWriteAccess) {
       return toast.error('You do not have permission to modify pricing.');
-    if (!targetCustomerId)
+    }
+    if (!targetCustomerId) {
       return toast.error('No active customer assigned to this division.');
+    }
 
     setIsSaving(true);
 
     try {
       if (activeMainTab === 'Processing') {
         const payload = { customer: targetCustomerId };
-        processingCharges.forEach((charge) => {
-          payload[charge.id] = charge.value === '' ? 0 : Number(charge.value);
-        });
+        for (const charge of processingCharges) {
+          const parsed = Number(charge.value);
+          const numericVal =
+            charge.value === '' || !Number.isFinite(parsed) ? 0 : parsed;
+          if (numericVal < 0) {
+            toast.error(`${charge.name} cannot be negative.`);
+            return;
+          }
+          payload[charge.id] = numericVal;
+        }
 
-        if (globalCharges.length > 0) {
+        if (activeProcessingConfig?._id) {
           await dispatch(
             updateProcessingCharge({
-              id: globalCharges[0]._id,
+              id: activeProcessingConfig._id,
               chargeData: payload,
             }),
           ).unwrap();
         } else {
           await dispatch(createProcessingCharge(payload)).unwrap();
         }
-        toast.success('Processing pricing successfully updated.');
+
+        // Re-fetch from DB so the UI reflects the exact persisted document
+        await dispatch(
+          fetchProcessingChargesByCustomer(targetCustomerId),
+        ).unwrap();
+        toast.success('Processing pricing successfully saved.');
       } else if (activeMainTab === 'Receiving') {
         const payload = { customer: targetCustomerId };
-        receivingCharges.forEach((charge) => {
-          payload[charge.id] = charge.value === '' ? 0 : Number(charge.value);
-        });
+        for (const charge of receivingCharges) {
+          const parsed = Number(charge.value);
+          const numericVal =
+            charge.value === '' || !Number.isFinite(parsed) ? 0 : parsed;
+          if (numericVal < 0) {
+            toast.error(`${charge.name} cannot be negative.`);
+            return;
+          }
+          payload[charge.id] = numericVal;
+        }
 
-        if (globalReceiving.length > 0) {
+        if (activeReceivingConfig?._id) {
           await dispatch(
             updateReceivingCharge({
-              id: globalReceiving[0]._id,
+              id: activeReceivingConfig._id,
               updateData: payload,
             }),
           ).unwrap();
         } else {
           await dispatch(createReceivingCharge(payload)).unwrap();
         }
-        toast.success('Receiving pricing successfully updated.');
+
+        await dispatch(
+          fetchReceivingChargesByCustomer(targetCustomerId),
+        ).unwrap();
+        toast.success('Receiving pricing successfully saved.');
       }
     } catch (error) {
-      toast.error(`Failed to save configuration: ${error}`);
+      const errMsg =
+        typeof error === 'string'
+          ? error
+          : error?.message || 'Unexpected error saving configuration.';
+      toast.error(`Failed to save configuration: ${errMsg}`);
     } finally {
       setIsSaving(false);
     }
@@ -231,7 +290,9 @@ export default function ProcessingTab({ customerData }) {
               ? item.id === 'baseWeightAllowance' ||
                 item.id === 'weightOfPallet'
                 ? Number(item.value).toFixed(0)
-                : Number(item.value).toFixed(2)
+                : item.id === 'shippingSurcharge'
+                  ? Number(item.value).toString()
+                  : Number(item.value).toFixed(2)
               : '0';
 
           return (
@@ -255,8 +316,9 @@ export default function ProcessingTab({ customerData }) {
     </div>
   );
 
-  const isDataLoading =
-    processingStatus === 'loading' || receivingStatus === 'loading';
+  const isInitialLoading =
+    !isSaving &&
+    (processingStatus === 'loading' || receivingStatus === 'loading');
   const inputClass =
     'w-full bg-white/60 border border-slate-200 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 rounded-lg px-3 py-2.5 text-sm font-bold text-slate-800 outline-none transition-all placeholder:text-slate-400 text-center';
 
@@ -268,6 +330,7 @@ export default function ProcessingTab({ customerData }) {
           {['Processing', 'Receiving'].map((tab) => (
             <button
               key={tab}
+              type="button"
               onClick={() => {
                 setActiveMainTab(tab);
                 setActiveSubView('Form');
@@ -285,16 +348,17 @@ export default function ProcessingTab({ customerData }) {
 
         {activeSubView === 'Form' && hasWriteAccess && (
           <button
+            type="button"
             onClick={handleSaveConfiguration}
-            disabled={isSaving || isDataLoading}
-            className="flex items-center gap-2 px-6 py-2.5 bg-brand-gold text-white rounded-xl text-xs font-black uppercase tracking-widest shadow-lg shadow-brand-gold/20 hover:scale-105 transition-all active:scale-95 disabled:opacity-50 disabled:hover:scale-100"
+            disabled={isSaving || isInitialLoading}
+            className="flex items-center gap-2 px-6 py-2.5 bg-brand-gold text-white rounded-xl text-xs font-black uppercase tracking-widest shadow-lg shadow-brand-gold/20 hover:scale-105 transition-all active:scale-95 disabled:opacity-50 disabled:hover:scale-100 cursor-pointer"
           >
             {isSaving ? (
               <Loader2 size={16} className="animate-spin" />
             ) : (
               <Save size={16} />
             )}
-            Save Configuration
+            {isSaving ? 'Saving...' : 'Save Configuration'}
           </button>
         )}
       </div>
@@ -302,6 +366,7 @@ export default function ProcessingTab({ customerData }) {
       {/* Sub-View Toggles */}
       <div className="flex items-center gap-3 border-b border-slate-200/60 pb-3">
         <button
+          type="button"
           onClick={() => setActiveSubView('Form')}
           className={`flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-black uppercase tracking-widest transition-colors rounded-lg ${
             activeSubView === 'Form'
@@ -312,6 +377,7 @@ export default function ProcessingTab({ customerData }) {
           <Settings2 size={14} /> Pricing Form
         </button>
         <button
+          type="button"
           onClick={() => setActiveSubView('Rules')}
           className={`flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-black uppercase tracking-widest transition-colors rounded-lg ${
             activeSubView === 'Rules'
@@ -324,7 +390,7 @@ export default function ProcessingTab({ customerData }) {
       </div>
 
       {/* View Content Logic */}
-      {isDataLoading ? (
+      {isInitialLoading ? (
         <div className="flex justify-center items-center py-20">
           <Loader2 size={32} className="animate-spin text-brand-gold" />
         </div>
