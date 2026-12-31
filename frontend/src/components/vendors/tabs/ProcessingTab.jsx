@@ -1,7 +1,16 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { Loader2, Save, ShieldAlert, FileText, Settings2, Calculator } from 'lucide-react';
+import { useParams } from 'react-router-dom';
+import {
+  Loader2,
+  Save,
+  ShieldAlert,
+  FileText,
+  Settings2,
+  Calculator,
+} from 'lucide-react';
 import { toast } from 'sonner';
+import api from '../../../utils/api';
 import ChargeList from './ChargeList';
 
 // Redux Actions
@@ -49,14 +58,19 @@ const RECEIVING_CHARGE_MAP = [
   { id: 'suppliedPalletFeeRate', name: 'Supplied Pallet Fee Rate', ruleFn: (v) => `Fee for pallets provided to the client ($${v}).` },
 ];
 
-export default function ProcessingTab({ customerData }) {
+export default function ProcessingTab({ customerData, divisionId, divisionData }) {
   const dispatch = useDispatch();
+  const params = useParams();
 
   // Navigation State
   const [activeMainTab, setActiveMainTab] = useState('Processing');
   const [activeSubView, setActiveSubView] = useState('Form');
 
   const [isSaving, setIsSaving] = useState(false);
+
+  // Order Portal Visibility State (per division)
+  const [allowedFields, setAllowedFields] = useState([]);
+  const [isLoadingVisibility, setIsLoadingVisibility] = useState(false);
 
   // Simulation State for Receiving Calculator
   const [simWeight, setSimWeight] = useState(2116);
@@ -67,6 +81,14 @@ export default function ProcessingTab({ customerData }) {
   const targetCustomerId =
     typeof customerData === 'object' ? customerData?._id : customerData;
 
+  const targetDivisionId =
+    (typeof divisionData === 'object' ? divisionData?._id : divisionData) ||
+    divisionId ||
+    params.divisionId ||
+    (params.id && String(params.id) !== String(targetCustomerId)
+      ? params.id
+      : null);
+
   const { user } = useSelector((state) => state.auth);
   const { items: globalCharges = [], status: processingStatus } = useSelector(
     (state) => state.processingCharges,
@@ -75,7 +97,7 @@ export default function ProcessingTab({ customerData }) {
     (state) => state.receivingCharges,
   );
 
-  // Match the exact config belonging to the current customer (prevents overwriting a stale customer record)
+  // Match the exact config belonging to the current customer
   const activeProcessingConfig = useMemo(() => {
     if (!targetCustomerId || !Array.isArray(globalCharges)) return null;
     return (
@@ -98,7 +120,6 @@ export default function ProcessingTab({ customerData }) {
     );
   }, [globalReceiving, targetCustomerId]);
 
-  // Initialize with mapped arrays to ensure fields always render even if API is empty
   const [processingCharges, setProcessingCharges] = useState(() =>
     CHARGE_MAP.map((c) => ({ ...c, value: '' })),
   );
@@ -118,6 +139,36 @@ export default function ProcessingTab({ customerData }) {
       dispatch(fetchReceivingChargesByCustomer(targetCustomerId));
     }
   }, [targetCustomerId, dispatch]);
+
+  // Fetch allowed Order Portal processing charge fields for this division
+  useEffect(() => {
+    if (!targetDivisionId) {
+      setAllowedFields([]);
+      return;
+    }
+
+    let isMounted = true;
+    const fetchAllowedFields = async () => {
+      setIsLoadingVisibility(true);
+      try {
+        const res = await api.get(
+          `/allowed-processing-charges/division/${targetDivisionId}`,
+        );
+        const fields = res?.data?.data?.config?.allowedFields || [];
+        if (isMounted) setAllowedFields(fields);
+      } catch (err) {
+        console.warn('Could not load division visibility settings:', err);
+        if (isMounted) setAllowedFields([]);
+      } finally {
+        if (isMounted) setIsLoadingVisibility(false);
+      }
+    };
+
+    fetchAllowedFields();
+    return () => {
+      isMounted = false;
+    };
+  }, [targetDivisionId]);
 
   useEffect(() => {
     const mappedUIArray = CHARGE_MAP.map((field) => ({
@@ -159,6 +210,29 @@ export default function ProcessingTab({ customerData }) {
     );
   };
 
+  const handleToggleAllowedField = (fieldId) => {
+    setAllowedFields((prev) =>
+      prev.includes(fieldId)
+        ? prev.filter((id) => id !== fieldId)
+        : [...prev, fieldId],
+    );
+  };
+
+  const handleSelectAllAllowedFields = () => {
+    setAllowedFields(CHARGE_MAP.map((c) => c.id));
+  };
+
+  const handleClearAllAllowedFields = () => {
+    setAllowedFields([]);
+  };
+
+  // On the Order Portal, only display fields explicitly allowed for this division
+  const displayedProcessingCharges = useMemo(() => {
+    if (!isOrderPortal) return processingCharges;
+    const allowedSet = new Set(allowedFields);
+    return processingCharges.filter((c) => allowedSet.has(c.id));
+  }, [processingCharges, allowedFields, isOrderPortal]);
+
   const handleSaveConfiguration = async () => {
     if (!hasWriteAccess) {
       return toast.error('You do not have permission to modify pricing.');
@@ -194,11 +268,22 @@ export default function ProcessingTab({ customerData }) {
           await dispatch(createProcessingCharge(payload)).unwrap();
         }
 
-        // Re-fetch from DB so the UI reflects the exact persisted document
+        // Persist division Order Portal visibility settings alongside the rates
+        if (targetDivisionId) {
+          const visRes = await api.put(
+            `/allowed-processing-charges/division/${targetDivisionId}`,
+            { allowedFields },
+          );
+          const savedFields = visRes?.data?.data?.config?.allowedFields;
+          if (Array.isArray(savedFields)) {
+            setAllowedFields(savedFields);
+          }
+        }
+
         await dispatch(
           fetchProcessingChargesByCustomer(targetCustomerId),
         ).unwrap();
-        toast.success('Processing pricing successfully saved.');
+        toast.success('Processing pricing & portal visibility saved.');
       } else if (activeMainTab === 'Receiving') {
         const payload = { customer: targetCustomerId };
         for (const charge of receivingCharges) {
@@ -230,9 +315,10 @@ export default function ProcessingTab({ customerData }) {
       }
     } catch (error) {
       const errMsg =
-        typeof error === 'string'
+        error?.response?.data?.message ||
+        (typeof error === 'string'
           ? error
-          : error?.message || 'Unexpected error saving configuration.';
+          : error?.message || 'Unexpected error saving configuration.');
       toast.error(`Failed to save configuration: ${errMsg}`);
     } finally {
       setIsSaving(false);
@@ -318,7 +404,10 @@ export default function ProcessingTab({ customerData }) {
 
   const isInitialLoading =
     !isSaving &&
-    (processingStatus === 'loading' || receivingStatus === 'loading');
+    (processingStatus === 'loading' ||
+      receivingStatus === 'loading' ||
+      isLoadingVisibility);
+
   const inputClass =
     'w-full bg-white/60 border border-slate-200 focus:border-brand-gold focus:ring-2 focus:ring-brand-gold/20 rounded-lg px-3 py-2.5 text-sm font-bold text-slate-800 outline-none transition-all placeholder:text-slate-400 text-center';
 
@@ -405,13 +494,31 @@ export default function ProcessingTab({ customerData }) {
           {/* Processing Route */}
           {activeMainTab === 'Processing' &&
             (activeSubView === 'Form' ? (
-              <ChargeList
-                title="Processing Fees Breakdown"
-                charges={processingCharges}
-                setCharges={setProcessingCharges}
-              />
+              displayedProcessingCharges.length > 0 ? (
+                <ChargeList
+                  title="Processing Fees Breakdown"
+                  charges={displayedProcessingCharges}
+                  setCharges={setProcessingCharges}
+                  showVisibilityControls={
+                    hasWriteAccess && Boolean(targetDivisionId)
+                  }
+                  allowedFields={allowedFields}
+                  onToggleField={handleToggleAllowedField}
+                  onSelectAllFields={handleSelectAllAllowedFields}
+                  onClearAllFields={handleClearAllAllowedFields}
+                />
+              ) : (
+                <div className="py-12 text-center bg-white/40 rounded-3xl border border-white/60 text-slate-500">
+                  <p className="text-xs font-black uppercase tracking-widest">
+                    No processing fee fields are enabled for this division.
+                  </p>
+                </div>
+              )
             ) : (
-              <RulesCard title="Processing" chargesData={processingCharges} />
+              <RulesCard
+                title="Processing"
+                chargesData={displayedProcessingCharges}
+              />
             ))}
 
           {/* Receiving Route */}

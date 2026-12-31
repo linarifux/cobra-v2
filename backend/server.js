@@ -31,6 +31,7 @@ import vendorCarrierRoutes from './routes/vendorCarrierRoutes.js';
 import processingChargeRoutes from './routes/processingChargeRoutes.js';
 import receivingChargeRoutes from './routes/receivingChargeRoutes.js';
 import netSuiteRoutes from './routes/netsuiteRoutes.js';
+import allowedProcessingChargeRoutes from './routes/allowedProcessingChargeRoutes.js';
 
 import freightProviderRouter from './routes/freightProviderRoutes.js';
 
@@ -100,6 +101,7 @@ app.use('/api/v1/vendor-carriers', vendorCarrierRoutes);
 app.use('/api/v1/processing-charges', processingChargeRoutes);
 app.use('/api/v1/receiving-charges', receivingChargeRoutes);
 app.use('/api/v1/netsuite', netSuiteRoutes);
+app.use('/api/v1/allowed-processing-charges', allowedProcessingChargeRoutes);
 
 
 app.use('/api/v1/freight-providers', freightProviderRouter);
